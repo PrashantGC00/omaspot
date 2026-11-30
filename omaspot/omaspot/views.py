@@ -142,7 +142,7 @@ async def artist(app, key):
     sections = [{"title": "Albums", "items": [album_tile(x) for x in full]},
                 {"title": "Singles and EPs", "items": [album_tile(x) for x in singles]}]
     if top:
-        p.set_mode("mixed", hero=True, table_lines=min(len(top), 5) * 2, title="Popular")
+        p.set_mode("mixed", hero=True, table_lines=len(top) * 2, title="Popular")   # all of them: the page scrolls
         p.show_tracks(top, ("uris",))
     else:
         p.set_mode("grid", hero=True)
@@ -179,7 +179,7 @@ async def query(app, key):
         p.show_empty(I.SEARCH, f"No results for “{q}”", "Check the spelling, or try fewer words.")
         return
     if tracks:
-        p.set_mode("mixed", hero=False, table_lines=min(len(tracks), 6) * 2, title="Songs")
+        p.set_mode("mixed", hero=False, table_lines=len(tracks) * 2, title="Songs")
         p.show_tracks(tracks, ("uris",))
     else:
         p.set_mode("grid", hero=False)

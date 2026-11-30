@@ -8,6 +8,7 @@ import random
 from PIL import Image, ImageDraw, ImageFont
 from rich.text import Text
 from textual import work
+from textual.geometry import Region
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Button, DataTable, Static
 
@@ -17,8 +18,8 @@ from . import kittygfx
 from .covers import load_cover, load_thumb
 from .items import play_args
 from .theme import C, mix, rgb
-from .util import ago, artists, fmt
-from .widgets import Head, IconButton, Link, Scroller, Tile, Tracks
+from .util import ago, artist_line, artist_spans, artists, fmt, linked
+from .widgets import Head, IconButton, Link, Scroller, SmoothWheel, Tile, Tracks
 
 COLS = ["#", "Title", "Album", "Added", "", "Len"]
 C_NUM, C_TITLE, C_ALBUM, C_ADDED, C_LIKE, C_LEN = range(6)
@@ -55,7 +56,12 @@ def liked_cover(acc: str, bg: str, hi: str, size: int = 160) -> Image.Image:
     return img
 
 
-class MainPane(Vertical):
+class MainPane(SmoothWheel, Vertical):
+    """The main page. In "mixed" mode (artist, search: songs over cover tiles) the whole page scrolls as one:
+    the table shows every song and the tiles take their full height, instead of two small boxes that each
+    scroll on their own."""
+    STEP = 2
+
     def __init__(self, **kw):
         super().__init__(**kw)
         self.rows: list[dict] = []
@@ -156,8 +162,10 @@ class MainPane(Vertical):
             return r["cells"]
         tr, playing = r["tr"], i == self.marked
         num = self.num_cell(i)
-        title = Text.assemble((tr.get("name", ""), f"bold {C.hi}" if playing else C.fg), "\n", (artists(tr), C.soft),
-                              no_wrap=True, overflow="ellipsis")
+        name = tr.get("name", "")
+        title = Text.assemble(linked(name, artist_spans(name, tr.get("artists"), title=True),
+                                     f"bold {C.hi}" if playing else C.fg),
+                              "\n", artist_line(tr, C.soft), no_wrap=True, overflow="ellipsis")
         album = Text((tr.get("album") or {}).get("name", ""), style=C.hi if playing else C.soft, no_wrap=True, overflow="ellipsis")
         return (num, title, album, Text(ago(tr.get("_added")), style=C.dim, no_wrap=True), self.heart(tr.get("uri")),
                 Text(fmt(tr.get("duration_ms")), style=C.soft, justify="right"))
@@ -327,7 +335,12 @@ class MainPane(Vertical):
         table_on = mode in ("list", "mixed")
         q("#thead").display = table_on
         self.table.display = table_on
-        self.table.styles.height = table_lines if mode == "mixed" and table_lines else "1fr"
+        page = mode == "mixed"                 # one page scroll: full-height table + tiles under it
+        self.table.styles.height = table_lines if page and table_lines else "1fr"
+        q("#grid").styles.height = "auto" if page else "1fr"
+        if page != (self.styles.overflow_y == "auto"):
+            self.styles.overflow_y = "auto" if page else "hidden"
+            self.scroll_home(animate=False)
         q("#grid").display = mode in ("grid", "mixed")
         q("#empty").display = mode == "empty"
         q("#prefs").display = mode == "prefs"
@@ -644,6 +657,9 @@ class MainPane(Vertical):
         prev, self._cursor = getattr(self, "_cursor", -1), event.cursor_row
         self.refresh_num(prev)
         self.refresh_num(event.cursor_row)
+        if self.mode == "mixed" and event.cursor_row >= 0:      # the page scrolls, not the table: follow the cursor
+            tv = self.table.virtual_region
+            self.scroll_to_region(Region(0, tv.y + event.cursor_row * 2, 1, 2), animate=False)
 
     def on_head_sort(self, event: Head.Sort):
         self.sort_by(event.name)
@@ -680,10 +696,16 @@ class MainPane(Vertical):
             if col == C_LIKE:
                 app.toggle_like(tr["uri"])
                 return
-            if col == C_TITLE and msg.line == 1:
-                a = next((a for a in tr.get("artists", []) if a.get("id")), None)
-                if a:
+            idx = (msg.event.style.meta or {}).get("artist") if col == C_TITLE else None
+            if idx is not None or (col == C_TITLE and msg.line == 1):
+                # the artist clicked (each name on the artist line, or a "feat. X" in the title);
+                # between names on the artist line: the first artist, as before
+                arts = [a for a in tr.get("artists", []) if a]
+                a = arts[idx] if idx is not None and idx < len(arts) else next((a for a in arts if a.get("id")), None)
+                if a and a.get("id"):
                     app.go(("artist", a["id"], a.get("name", "")))
+                elif a:
+                    app.goto_artist_named(a.get("name", ""))
                 return
             if col == C_ALBUM and (tr.get("album") or {}).get("id") and app.view_key[0] != "album":
                 app.go(("album", tr["album"]["id"]))

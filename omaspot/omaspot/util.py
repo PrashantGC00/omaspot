@@ -4,6 +4,8 @@ from datetime import datetime, timezone
 from rich.text import Text
 
 from .theme import C
+import re
+from rich.style import Style
 
 
 
@@ -45,6 +47,63 @@ def pick_image(images, target: int = 300) -> str | None:
 
 def artists(t) -> str:
     return ", ".join(a.get("name", "") for a in (t or {}).get("artists", []) if a)
+
+
+# "(with YUNGBLUD & Travis Barker)", "feat. X", "ft. X", "featuring X", "w/ X": guest artists named in a title
+FEAT = re.compile(r"(?:^|[\s(\[\-–—])(?:feat\.?|ft\.?|featuring|with|w/)\s+", re.I)
+
+
+def artist_spans(text: str, arts, title: bool = False) -> list[tuple[int, int, int]]:
+    """(start, end, artist index) of each of the song's artists named in `text`. In a title only names after a
+    "feat. / ft. / with / featuring" count (so a word in the song name that happens to match isn't a link)."""
+    start = 0
+    if title:
+        m = FEAT.search(text)
+        if not m:
+            return []
+        start = m.end()
+    spans = []
+    for i, a in enumerate(arts or []):
+        name = (a or {}).get("name") or ""
+        if not name:
+            continue
+        m = re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", text[start:], re.I)
+        if m:
+            spans.append((start + m.start(), start + m.end(), i))
+    spans.sort(key=lambda s: (s[0], -(s[1] - s[0])))
+    out, end = [], -1
+    for s in spans:                      # drop overlaps (a name inside a longer one): first / longest wins
+        if s[0] >= end:
+            out.append(s)
+            end = s[1]
+    return out
+
+
+def linked(text: str, spans, style: str = "", **kw) -> Text:
+    """text with each span tagged meta {"artist": index}: a click reads event.style.meta["artist"]."""
+    t = Text(text, style=style, **kw)
+    for s, e, i in spans:
+        t.stylize(Style(meta={"artist": i}), s, e)
+    return t
+
+
+def artist_text(t) -> tuple[str, list]:
+    """("A, B, C", spans of each name): the artist line and where each artist sits in it."""
+    text, spans = "", []
+    for i, a in enumerate((t or {}).get("artists", []) or []):
+        if not a:
+            continue
+        if text:
+            text += ", "
+        name = a.get("name", "")
+        spans.append((len(text), len(text) + len(name), i))
+        text += name
+    return text, spans
+
+
+def artist_line(t, style: str = "", **kw) -> Text:
+    """"A, B, C" with each name tagged (see linked)."""
+    return linked(*artist_text(t), style, **kw)
 
 
 def bar(frac: float, cells: int) -> Text:

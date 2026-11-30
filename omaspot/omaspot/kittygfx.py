@@ -17,6 +17,7 @@ HERO_ID = 4244         # normal mode: album/playlist cover in the header
 MINI_ID = 4245         # normal mode: song cover in the player bar
 STATIC_ID = 4246       # focus mode: sleeve, big title, up next (re-sent only when they change)
 TITLE_ID = 4248        # Turntable: the big title (scrolls when it is too long)
+THUMB_ID = 4249        # Turntable: the song cover by the title while a playlist is the sleeve
 _seq = itertools.count()
 
 
@@ -51,7 +52,7 @@ def place(write, img, x: int, y: int, cols: int, rows: int, image_id: int = IMAG
 
 
 def clear(write):
-    for image_id in (IMAGE_ID, BARS_ID, STATIC_ID, TITLE_ID):
+    for image_id in (IMAGE_ID, BARS_ID, STATIC_ID, TITLE_ID, THUMB_ID):
         write(f"\x1b_Ga=d,d=I,i={image_id},q=2\x1b\\")
 
 

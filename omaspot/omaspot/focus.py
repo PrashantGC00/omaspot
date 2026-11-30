@@ -15,12 +15,14 @@ import time
 from PIL import Image, ImageDraw, ImageFilter
 from rich.segment import Segment
 from rich.style import Style
+from textual.message import Message
 from textual.strip import Strip
 from textual.widget import Widget
 
 from . import config, kittygfx, scene
 from . import theme as T
 from .covers import DEFAULT_PALETTE, mix, to_hex
+from .util import artist_text
 
 OMEGA = 2 * math.pi / 1.8          # 33⅓ rpm
 CAVA_CONF = config.CACHE / "cava.conf"
@@ -94,6 +96,18 @@ class FocusCanvas(Widget):
         super().__init__(**kw)
         self.playing = False
         self.cover: Image.Image | None = None
+        self.sleeve: Image.Image | None = None   # a playlist's cover: the sleeve, with the song's by the title
+        self.sleeve_name = ""
+        self.sleeve_key = None                   # the playlist's page (clicking the sleeve opens it)
+        self.position = None                     # (12, 48): where the song sits in the playlist
+        self.links = {}                          # page keys: album, artist (clicks in the scene)
+        self.uri = None
+        self.liked = None                        # the playing song is in Liked Songs (None: not known yet)
+        self.hover = None                        # the clickable spot under the mouse (scene.targets)
+        self._swap_t, self._swap_prev = 1.0, None   # song change: the record slides into the sleeve and back
+        self._labels = (None, {})                # the song cover in the record's hole, by rotation phase
+        self._L = None                           # last layout + cell size, for clicks
+        self._thumb_prev, self._thumb_t, self._thumb_sent = None, 1.0, None   # the thumbnail's change animation
         self.palette = list(DEFAULT_PALETTE)
         self.cava = Cava(bars=40)
         self.rot = 0.0
@@ -106,6 +120,7 @@ class FocusCanvas(Widget):
         self._discs = (None, {})   # (size key, {phase: disc image})
         self._backdrop = None
         self.pulse = scene.Pulse()  # the album-colour wash beats with the bass
+        self.fx = scene.Fx()        # needle shake, dust, sparkling caps, drifting wash
         self._last = time.monotonic()
         self._rows: list[Strip] = []
         self._styles: dict = {}
@@ -128,7 +143,7 @@ class FocusCanvas(Widget):
             self._timer = None
         if self.gfx:
             self._write(kittygfx.clear)
-            self._static_key = self._title_key = None
+            self._static_key = self._title_key = self._thumb_sent = None
         await self.cava.stop()
 
     def _write(self, fn, *args):
@@ -138,8 +153,121 @@ class FocusCanvas(Widget):
 
     def set_cover(self, img, palette):
         # drop both resized-cover caches, or a new song with a same-size cover keeps showing the old one
+        if img is not self.cover and self.sleeve is not None:
+            self._thumb_prev, self._thumb_t = self.cover, 0.0     # the thumbnail by the title animates to the new one
+        if img is not None and self.cover is not None and img is not self.cover and self._timer:
+            self._swap_prev, self._swap_t = self.cover, 0.0       # swap the record (Turntable showing)
         self.cover, self.palette, self._cover_fit = img, palette, None
         self._idle_frames = 0
+
+    class Open(Message):
+        """A page to open from Turntable (the sleeve's playlist, the album, the artist)."""
+        def __init__(self, key):
+            super().__init__()
+            self.key = key
+
+    class Like(Message):
+        """The heart by "artist · album" was clicked."""
+        def __init__(self, uri):
+            super().__init__()
+            self.uri = uri
+
+    def set_links(self, item):
+        """The playing song's album / artist pages and uri, for clicks in the scene."""
+        item = item or {}
+        al = item.get("album") or {}
+        ar = next((a for a in item.get("artists") or [] if a and a.get("id")), None)
+        self.links = {"album": ("album", al["id"]) if al.get("id") else None,
+                      "artist": ("artist", ar["id"], ar.get("name", "")) if ar else None,
+                      "artists": [("artist", a["id"], a.get("name", "")) if a.get("id") else None
+                                  for a in item.get("artists") or [] if a]}
+        self.artist_text, self.artist_spans = artist_text(item)
+        if item.get("uri") != self.uri:
+            self.uri, self.liked = item.get("uri"), None
+
+    def set_liked(self, uri, liked):
+        if uri == self.uri and liked != self.liked:
+            self.liked, self._idle_frames = liked, 0
+
+    def open_target(self, name: str | None = "sleeve"):
+        """The page a spot in the scene opens: the sleeve opens its playlist (or the album when the sleeve is
+        the album cover), the thumbnail the album, the artist line the artist."""
+        if name == "sleeve":
+            return self.sleeve_key if self.sleeve is not None else self.links.get("album")
+        if name in ("thumb", "album"):
+            return self.links.get("album")
+        if name == "artist":
+            return self.links.get("artist")
+        if name and name.startswith("artist:"):          # one of several artists on the line
+            arts = self.links.get("artists") or []
+            i = int(name.split(":")[1])
+            return arts[i] if i < len(arts) else None
+        return None
+
+    def _hit(self, event):
+        if self._L is None or self.cover is None:
+            return None
+        L, cw, ch = self._L
+        px, py = (event.x + 0.5) * cw, (event.y + 0.5) * ch
+        thumb = self.sleeve is not None
+        for name, (x0, y0, x1, y1) in scene.targets(L, ch, thumb, self.sub, getattr(self, "artist_text", ""),
+                                                    self.liked is not None, getattr(self, "artist_spans", None)):
+            if x0 <= px <= x1 and y0 <= py <= y1:
+                return name
+        return None
+
+    def on_mouse_move(self, event):
+        name = self._hit(event)
+        if name == "sleeve" and not self.open_target("sleeve"):
+            name = None
+        if name != self.hover:
+            self.hover, self._idle_frames = name, 0
+            try:
+                self.styles.pointer = "pointer" if name else "default"
+            except Exception:
+                pass
+
+    def on_leave(self, event):
+        if self.hover is not None:
+            self.hover, self._idle_frames = None, 0
+            try:
+                self.styles.pointer = "default"
+            except Exception:
+                pass
+
+    def set_sleeve(self, img, name: str = "", key=None):
+        self.sleeve_key = key
+        if img is not self.sleeve or name != self.sleeve_name:
+            if self.sleeve is None and img is not None:
+                self._thumb_prev, self._thumb_t = None, 0.0       # the thumbnail fades in
+            self.sleeve, self.sleeve_name, self._idle_frames = img, name, 0
+
+    def set_position(self, pos):
+        if pos != self.position:
+            self.position, self._idle_frames = pos, 0
+
+    def on_click(self, event):
+        name = self._hit(event)
+        if name == "heart":
+            if self.uri:
+                self.post_message(self.Like(self.uri))
+            return
+        key = self.open_target(name) if name else None
+        if key:
+            self.post_message(self.Open(key))
+
+    def _label(self, L, phase_i: int):
+        """The song's cover, round, in the record's hole, at one of scene.LABEL_PHASES rotations (cached)."""
+        cover = self._swap_prev if self._swap_t < 0.5 and self._swap_prev is not None else self.cover
+        if self.sleeve is None or cover is None:
+            return None
+        key = (id(cover), round(L.hole, 1))
+        if self._labels[0] != key:
+            self._labels = (key, {})
+        img = self._labels[1].get(phase_i)
+        if img is None:
+            img = self._labels[1][phase_i] = scene.label(cover, L.hole, phase_i)
+        return img
 
     def redraw(self):
         """Force the next frames to draw (window shown again, resized, track changed)."""
@@ -175,6 +303,7 @@ class FocusCanvas(Widget):
             return
         # paused and settled (record stopped, bars down): draw a few more frames, then stop until something moves
         moving = (self.playing or self.speed > 0.02 or self.pulse.value > 0.01 or getattr(self, "marquee", False)
+                  or self._thumb_t < 1 or self._swap_t < 1 or bool(self.fx.parts)
                   or any(v > 0.01 for v in self.shown) or any(v > 0.01 for v in self.peaks))
         self._idle_frames = 0 if moving else self._idle_frames + 1
         if self._idle_frames > 6:
@@ -224,57 +353,115 @@ class FocusCanvas(Widget):
         for i in range(n):
             target = levels[i] if i < len(levels) else 0.0
             self.shown[i] += (target - self.shown[i]) * (rise if target > self.shown[i] else fall)
+            if self.shown[i] > self.peaks[i] + 0.015:
+                self.fx.new_peak(i)                    # the cap is pushed up: it sparkles
             self.peaks[i] = max(self.shown[i], self.peaks[i] - 0.18 * dt)
 
-    def _paint_bars_k(self, L, dt: float):
-        self._step_levels(dt)
-        size = (max(1, L.FW // 4), max(1, L.FH // 4))
-        key = (size, tuple(map(tuple, self.palette)))
-        if not self._backdrop or self._backdrop[0] != key:
-            self._backdrop = (key, scene.backdrop(size, self.palette))
-        levels = self.cava.levels if self.playing else [0.0] * len(self.shown)
-        beat = self.pulse.step(levels, dt) if getattr(self.app, "settings", None) is None or self.app.settings.focus_pulse else 0.0
-        base = scene.pulse_backdrop(self._backdrop[1], beat)
-        return scene.paint_bars(base, L, self.shown, self.peaks, self.palette, 0.25)
+    def _pref(self, name: str, default=True):
+        """A Turntable setting; the effects only count while the master "Music effects" switch is on
+        (the full-window wash is layout, not an effect: it stays as set)."""
+        st = getattr(self.app, "settings", None)
+        if st is None:
+            return default
+        if name not in ("focus_pulse", "full_wash") and isinstance(default, bool) and not st.focus_pulse:
+            return False
+        return getattr(st, name, default)
 
-    def _paint_record_k(self, L, box, cw: float, ch: float):
+    def _paint_bars_k(self, L, dt: float, full=None, off=(0, 0)):
+        """The back layer at quarter resolution: the album-colour wash + its pulse over `full` (the whole
+        window, in pixels; default just the canvas), with the bars and particles at the canvas's offset `off`."""
+        self._step_levels(dt)
+        FW, FH = full or (L.FW, L.FH)
+        size = (max(1, FW // 4), max(1, FH // 4))
+        levels = self.cava.levels if self.playing else [0.0] * len(self.shown)
+        on = self._pref("focus_pulse")
+        strength = self._pref("pulse_strength", 0.5) if on else 0.0
+        beat = self.pulse.step(levels, dt) if on else 0.0     # the beat itself (particles use it at full)
+        shown_beat = beat * strength                            # what the wash and bars show
+        # bars, caps and particles use the album colours lifted clear of the window's background
+        rkey = (tuple(map(tuple, self.palette)), T.C.bg)
+        if getattr(self, "_readable", (None,))[0] != rkey:
+            self._readable = (rkey, scene.readable(self.palette, _rgb(T.C.bg)))
+        vis = self._readable[1]
+        self.fx.step(levels, dt, L, self._pref("fx_particles"), beat, vis)
+        angle = round(self.fx.angle / 2) * 2 if self._pref("fx_drift") else 45.0   # the wash drifts (2° steps)
+        key = (size, tuple(map(tuple, self.palette)), angle)
+        if not self._backdrop or self._backdrop[0] != key:
+            self._backdrop = (key, scene.backdrop(size, self.palette, alpha=64, angle=angle))
+        wash = scene.pulse_backdrop(self._backdrop[1], shown_beat)
+        if wash is self._backdrop[1]:
+            wash = wash.copy()                     # the cached wash: don't draw the bars into it
+        clear = Image.new("RGBA", (max(1, L.FW // 4), max(1, L.FH // 4)), (0, 0, 0, 0))
+        img = scene.paint_bars(clear, L, self.shown, self.peaks, vis, 0.25, shown_beat,
+                               self.fx.flash if self._pref("fx_sparkle") else None)
+        img = scene.paint_dust(img, L, self.fx, vis, 0.25)
+        wash.alpha_composite(img, dest=(max(0, round(off[0] / 4)), max(0, round(off[1] / 4))))
+        return wash
+
+    def _paint_record_k(self, L, box, cw: float, ch: float, shift: float = 0.0):
         tw, th = cw / 2, ch / 2                       # grooves at half-cell size
-        key = (round(L.R, 1), round(tw, 2), round(th, 2))
+        tint = _rgb(T.C.acc)                          # a faint coloured-vinyl cast from the album
+        key = (round(L.R, 1), round(tw, 2), round(th, 2), tint)
         if self._discs[0] != key:
             self._discs = (key, {})
         idx = int((self.rot % math.pi) / math.pi * scene.PHASES) % scene.PHASES
         img = self._discs[1].get(idx)
         if img is None:
             tile = lambda g, fg, a, w, h: self._glyph(g, fg, a, scene.font(h * 0.86), w, h)
-            img = self._discs[1][idx] = scene.disc(L.R, L.hole, tw, th, idx * math.pi / scene.PHASES, tile)
+            img = self._discs[1][idx] = scene.disc(L.R, L.hole, tw, th, idx * math.pi / scene.PHASES, tile, tint)
         lift = max(0.0, min(1.0, (0.42 - self.arm) / 0.34))     # 0 = on the record, 1 = lifted
-        return scene.paint_record(L, box, cw, ch, img, lift)
+        if self._swap_t < 1:                                     # the arm lifts off while the record is swapped
+            lift = max(lift, min(1.0, 5 * min(self._swap_t, 1 - self._swap_t)))
+        li = int((self.rot % (2 * math.pi)) / (2 * math.pi) * scene.LABEL_PHASES) % scene.LABEL_PHASES
+        return scene.paint_record(L, box, cw, ch, img, lift, self._label(L, li), shift,
+                                  self.fx.needle(ch) if self._pref("fx_needle") and self.playing else (0.0, 0.0))
 
     async def _frame_kitty(self, w: int, h: int, dt: float, cw: float, ch: float):
         L = scene.layout(int(w * cw), int(h * ch), ch)
+        self._L = (L, cw, ch)
         r = self.region
-        bars = await asyncio.to_thread(self._paint_bars_k, L, dt)
-        self._write(kittygfx.place, bars, r.x, r.y, w, h, kittygfx.BARS_ID, -3)
-        skey = (r.x, r.y, w, h, id(self.cover), self.title, self.sub, tuple(self.up_next), T.C.acc, T.C.hi)
+        # the wash and its pulse cover the whole window (title bar and controls too, under their text);
+        # the bars and particles stay in the canvas
+        if self._pref("full_wash"):
+            sw, sh = self.app.size.width, self.app.size.height
+            bars = await asyncio.to_thread(self._paint_bars_k, L, dt, (int(sw * cw), int(sh * ch)),
+                                           (int(r.x * cw), int(r.y * ch)))
+            self._write(kittygfx.place, bars, 0, 0, sw, sh, kittygfx.BARS_ID, -3)
+        else:
+            bars = await asyncio.to_thread(self._paint_bars_k, L, dt)
+            self._write(kittygfx.place, bars, r.x, r.y, w, h, kittygfx.BARS_ID, -3)
+        if self._swap_t < 1:
+            self._swap_t = min(1.0, self._swap_t + dt / 0.9)
+            if self._swap_t >= 1:
+                self._swap_prev = None
+        # the album sleeve changes once the old record is back inside it
+        cover = self._swap_prev if self._swap_t < 0.5 and self._swap_prev is not None and self.sleeve is None else self.cover
+        hint = {"sleeve": "Open playlist" if self.sleeve is not None else "Open album"}.get(self.hover, "")
+        skey = (r.x, r.y, w, h, id(cover), id(self.sleeve), self.sleeve_name, self.position, self.title, self.sub,
+                tuple((e[0], e[1], id(e[2]) if len(e) > 2 else 0) for e in self.up_next), T.C.acc, T.C.hi, self.liked, hint)
         if skey != self._static_key:
             self._static_key = skey
             colors = (T.C.hi, T.C.soft, T.C.acc, T.C.dim)
-            st = await asyncio.to_thread(scene.paint_static, L, cw, ch, self.cover, self.title, self.sub, self.up_next, colors)
+            st = await asyncio.to_thread(scene.paint_static, L, cw, ch, cover, self.title, self.sub, self.up_next, colors,
+                                         self.sleeve, self.sleeve_name, self.position, self.liked, hint)
             self._write(kittygfx.place, st, r.x, r.y, w, h, kittygfx.STATIC_ID, -1)
         await self._title_k(L, r, dt, cw, ch)
+        await self._thumb_k(L, r, dt, cw, ch)
         self._tick = getattr(self, "_tick", 0) + 1
-        if self._tick % 2 == 0 or self._idle_frames:      # record + arm at 15 fps
-            box = scene.record_box(L, cw, ch)
-            rec = await asyncio.to_thread(self._paint_record_k, L, box, cw, ch)
+        if self._tick % 2 == 0 or self._idle_frames or self._swap_t < 1:   # record + arm at 15 fps (30 mid-swap)
+            shift = scene.swap_shift(L, self._swap_t)
+            box = scene.record_box(L, cw, ch, shift)
+            rec = await asyncio.to_thread(self._paint_record_k, L, box, cw, ch, shift)
             self._write(kittygfx.place, rec, r.x + box[0], r.y + box[1], box[2], box[3], kittygfx.IMAGE_ID, -2)
 
     async def _title_k(self, L, r, dt: float, cw: float, ch: float):
         """The big title: drawn once when it fits; a long one slides left (~70 px/s), holds 2 s at the start of
         each pass, and loops. Its own small image, so the rest of the scene isn't redrawn for it."""
-        box = scene.title_box(L, cw, ch)
+        thumb = self.sleeve is not None and self.cover is not None
+        box = scene.title_box(L, cw, ch, thumb)
         text = self.title or "Nothing playing"
-        self.marquee = scene.title_overflows(L, text, ch)
-        key = (r.x, r.y, box, text, T.C.hi)
+        self.marquee = scene.title_overflows(L, text, ch, thumb)
+        key = (r.x, r.y, box, text, T.C.hi, thumb)
         if key != getattr(self, "_title_key", None):
             self._title_key, self._title_off, self._title_hold = key, 0.0, 2.0
         elif not self.marquee:
@@ -289,9 +476,29 @@ class FocusCanvas(Widget):
                 self._title_off += 70 * dt
                 if self._title_off >= loop:
                     self._title_off, self._title_hold = 0.0, 2.0
-        img = await asyncio.to_thread(scene.paint_title, L, box, cw, ch, text, T.C.hi, self._title_off)
+        img = await asyncio.to_thread(scene.paint_title, L, box, cw, ch, text, T.C.hi, self._title_off, thumb)
         self._write(kittygfx.place, img, r.x + box[0], r.y + box[1], box[2], box[3], kittygfx.TITLE_ID, -1)
         self._title_sent = key
+
+    async def _thumb_k(self, L, r, dt: float, cw: float, ch: float):
+        """The song's cover by the title (only while a playlist is the sleeve). Sent once when settled;
+        on a song change it cross-fades, the new cover sliding up into place (~0.35 s)."""
+        if self.sleeve is None or self.cover is None:
+            self._thumb_t, self._thumb_prev = 1.0, None         # nothing to animate: let frames settle
+            if self._thumb_sent is not None:
+                self._write(kittygfx.delete, kittygfx.THUMB_ID)
+                self._thumb_sent = None
+            return
+        box = scene.thumb_box(L, cw, ch)
+        key = (r.x, r.y, box, id(self.cover))
+        if self._thumb_t >= 1 and self._thumb_sent == key:
+            return
+        self._thumb_t = min(1.0, self._thumb_t + dt / 0.35)
+        img = await asyncio.to_thread(scene.paint_thumb, L, box, cw, ch, self.cover, self._thumb_prev, self._thumb_t)
+        self._write(kittygfx.place, img, r.x + box[0], r.y + box[1], box[2], box[3], kittygfx.THUMB_ID, -1)
+        self._thumb_sent = key if self._thumb_t >= 1 else None
+        if self._thumb_t >= 1:
+            self._thumb_prev = None
 
     # ---- composition ----
     def _paint(self, W: int, H: int):
@@ -392,3 +599,8 @@ class FocusCanvas(Widget):
         u = 0.5 + 0.5 * rr * math.cos(t)
         v = 0.5 + 0.5 * rr * math.sin(t)
         return self.cover.getpixel((min(sw - 1, int(u * sw)), min(sh - 1, int(v * sh))))
+
+
+def _rgb(hex_colour: str):
+    h = hex_colour.lstrip("#")
+    return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))

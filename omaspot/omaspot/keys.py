@@ -22,6 +22,7 @@ SHORTCUTS = [
     ("devices", "open('devices')", "d", "Devices", "Library"),
     ("queue", "toggle_queue", "u", "Queue panel", "Library"),
     ("turntable", "focus_mode", "f", "Turntable", "Window"),
+    ("open_playing", "open_playing", "o", "Open what's playing (playlist / album)", "Window"),
     ("back", "back", "alt+left", "Back", "Window"),
     ("forward", "forward", "alt+right", "Forward", "Window"),
     ("help", "help", "question_mark", "All shortcuts", "Window"),

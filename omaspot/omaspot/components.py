@@ -14,7 +14,7 @@ from .focus import FocusCanvas
 from .items import playlist_key
 from .state import PlayerState
 from .theme import C, mix
-from .util import artists, fmt, pick_image
+from .util import artist_spans, artist_text, artists, fmt, pick_image
 from .widgets import IconButton, Marquee, Nav, QRow, Scroller, Slider, SmoothWheel
 
 NAV_INDEX = {"home": 0, "search": 1, "query": 1, "liked": 2, "queue": 3, "focus": 4, "devices": 5, "prefs": 6}
@@ -95,9 +95,10 @@ class PlayerBar(Horizontal):
             yield Static("", id="mini")          # empty until a song is playing (no placeholder cover)
             with Vertical(id="npcol"):
                 with Horizontal(id="nprow"):
-                    yield Marquee(id="np")
+                    yield Marquee(on_artist=lambda i: self.app.goto_np_artist(i), id="np")   # "feat. X" names
                     yield IconButton(I.FOCUS, id="b-focus")
-                yield Marquee(on_press=lambda: self.app.goto_np_artist(), id="npartist")
+                yield Marquee(on_press=lambda: self.app.goto_np_artist(),
+                              on_artist=lambda i: self.app.goto_np_artist(i), id="npartist")       # each name opens its artist
         with Vertical(id="ctr"):
             yield Transport()
         with Vertical(id="rt"):
@@ -116,8 +117,13 @@ class PlayerBar(Horizontal):
     def show(self, st: PlayerState):
         item = st.item
         np = self.query_one("#np", Marquee)
-        np.set(item.get("name", ""), f"bold {C.hi}") if item else np.set("Nothing playing", C.dim)
-        self.query_one("#npartist", Marquee).set(artists(item) if item else "")      # long ones scroll
+        if item:
+            name = item.get("name", "")
+            np.set(name, f"bold {C.hi}", artist_spans(name, item.get("artists"), title=True))
+        else:
+            np.set("Nothing playing", C.dim)
+        text, spans = artist_text(item) if item else ("", [])
+        self.query_one("#npartist", Marquee).set(text, "", spans)       # long ones scroll; each name opens its artist
         self.query_one(Transport).show(st)
         if st.device:
             name = st.device.get("name", "")
@@ -165,6 +171,7 @@ class FocusView(Vertical):
         canvas = self.query_one(FocusCanvas)
         canvas.playing = st.playing
         canvas.set_info(item.get("name", "") if item else "", sub)
+        canvas.set_links(item)
         if canvas.gfx:          # kitty: the big title is part of the scene
             self.query_one("#f-np", Static).update("")
         else:

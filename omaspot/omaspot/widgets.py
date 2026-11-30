@@ -2,6 +2,7 @@
 
 from rich.cells import cell_len
 from rich.text import Text
+from rich.style import Style
 from textual import events
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
@@ -128,19 +129,27 @@ class Marquee(Static):
     HOLD = 12                    # ticks to wait at the start of each pass (~1.8 s)
     GAP = "    ·    "
 
-    def __init__(self, text: str = "", style: str = "", on_press=None, **kw):
+    def __init__(self, text: str = "", style: str = "", on_press=None, on_artist=None, **kw):
         super().__init__("", **kw)
-        self._text, self._style, self.on_press = text, style, on_press
+        self._text, self._style, self.on_press, self.on_artist = text, style, on_press, on_artist
+        self._spans = []                       # (start, end, artist index): names that open that artist
         self._off, self._hold = 0, self.HOLD
 
-    def set(self, text: str, style: str = ""):
-        if (text, style) == (self._text, self._style):
+    def set(self, text: str, style: str = "", spans=None):
+        spans = list(spans or [])
+        if (text, style, spans) == (self._text, self._style, self._spans):
             return
-        self._text, self._style = text, style
+        self._text, self._style, self._spans = text, style, spans
         self._off, self._hold = 0, self.HOLD
         # full text first, so an auto width can grow (up to max-width) before the scroll window is measured
-        self.update(Text(text, style=style, no_wrap=True, overflow="ellipsis"))
+        self.update(self._tagged(text, spans, overflow="ellipsis"))
         self.call_after_refresh(self._draw)
+
+    def _tagged(self, text: str, spans, **kw) -> Text:
+        t = Text(text, style=self._style, no_wrap=True, **kw)
+        for s, e, i in spans:
+            t.stylize(Style(meta={"artist": i}), s, e)
+        return t
 
     def on_mount(self):
         self.set_interval(self.TICK, self._step)
@@ -167,12 +176,20 @@ class Marquee(Static):
     def _draw(self):
         w = self.size.width
         if not w or self._fits():
-            self.update(Text(self._text, style=self._style, no_wrap=True, overflow="ellipsis"))
+            self.update(self._tagged(self._text, self._spans, overflow="ellipsis"))
             return
         loop = self._text + self.GAP
-        self.update(Text((loop + loop)[self._off:self._off + w], style=self._style, no_wrap=True))
+        n = len(loop)
+        spans = [(s + k * n, e + k * n, i) for k in (0, 1) for s, e, i in self._spans]   # the tags loop too
+        full = self._tagged(loop + loop, spans)
+        self.update(full.divide([self._off, self._off + w])[1])
 
     def on_click(self, event: events.Click):
+        idx = (event.style.meta or {}).get("artist")
+        if idx is not None and self.on_artist:
+            event.stop()
+            self.on_artist(idx)
+            return
         if self.on_press:
             event.stop()
             self.on_press()

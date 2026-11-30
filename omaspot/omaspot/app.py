@@ -28,13 +28,13 @@ from .api import ApiError, Spotify
 from .components import FocusView, PlayerBar, QueuePanel, Sidebar, Transport, VolumeRow
 from .covers import DEFAULT_PALETTE, cover_path, load_cover, load_thumb, pick_cover_url
 from .focus import FocusCanvas
-from .items import play_args
+from .items import play_args, playlist_key
 from .pane import EQ, TILE_W, MainPane
 from .pics import Pics
 from .soloist import Soloist
 from .state import PlayerState, progress_from
 from .theme import C
-from .util import artists, web_link
+from .util import artists, pick_image, web_link
 from .widgets import Help, IconButton, Menu
 
 DIVIDER = "─" * 30
@@ -69,12 +69,15 @@ class Omaspot(App):
         self.in_focus = False
         self.shown = True                     # the window is on screen (Hyprland), not just focused
         self.cover_url = None
+        self.sleeve_for = None                # (context uri, playlists loaded) Turntable's sleeve was picked for
+        self.sleeve_pl = None                 # the playlist Turntable's sleeve shows (its uris for "12 / 48")
         self.palette = list(DEFAULT_PALETTE)  # the playing song's cover colours (Home's wash, focus mode)
         self.last_uri = None
         self.notif_id = None
         self.art_rows = 8
         self.ctl_busy = 0                     # controls in flight: state that overlaps them is stale and dropped
         self.ctl_at = 0.0                     # when the last control finished
+        self.pushed_at = 0.0                  # when Soloist last pushed a state (a read started before it is stale)
         self.poll_n = 0
         self.apply_appearance()
         self.ready = False                    # widget references below exist (set at the end of on_mount)
@@ -119,7 +122,7 @@ class Omaspot(App):
         self.set_interval(0.18, self.animate_marker)
         self.set_interval(1.0, self.check_shown)          # hidden by Super+M or a workspace switch: stop drawing
         self.set_keymap(self.settings.keys)               # the user's own keys (Preferences > shortcuts)
-        for sel in ("#grid", "#side", "#qlist", "#prefs"):
+        for sel in ("#main", "#grid", "#side", "#qlist", "#prefs"):    # #main scrolls on artist / search pages
             self.watch(q(sel), "scroll_y", lambda *_: self.pics.request(), init=False)
         try:   # the theme-set hook sends SIGUSR1 after `omarchy theme set`
             asyncio.get_running_loop().add_signal_handler(signal.SIGUSR1, lambda: self.call_later(self.reload_theme))
@@ -176,10 +179,16 @@ class Omaspot(App):
         if url and url != self.cover_url:
             self.cover_url = url
             self.fetch_cover(url)
+        ctx = st.context if st.item else None
+        if (ctx, self.playlists is not None) != self.sleeve_for:
+            self.sleeve_for = (ctx, self.playlists is not None)
+            self.fetch_sleeve(ctx)
         if st.uri and st.uri != self.last_uri:
             if self.last_uri is not None:
                 self.song_changed(st.item)
             self.last_uri = st.uri
+            self.check_liked(st.uri)
+        self.sleeve_position()                       # cheap; follows song changes and the shuffle button
         self.pane.mark_playing(st.uri)
         self.pane.refresh_num(self.pane.marked)      # its hover button follows play / pause
         self.pane.mark_context(st)
@@ -198,6 +207,7 @@ class Omaspot(App):
         if kind in ("auth_state", "ws_closed") or self.ctl_busy:
             return              # a control is in flight: its own refresh will confirm the result
         st = self.player
+        self.pushed_at = time.monotonic()
         if kind == "playback_state":
             new = PlayerState.from_soloist(ev)
             if new:
@@ -235,8 +245,10 @@ class Omaspot(App):
                 st = await self.sp.state()
             except Exception:
                 return
-        if self.ctl_busy or started < self.ctl_at:
-            return     # a control ran meanwhile: this reading predates it and would undo the optimistic UI
+        if self.ctl_busy or started < self.ctl_at or started < self.pushed_at:
+            # a control ran meanwhile, or Soloist pushed a newer state (after a skip: "buffering" is read,
+            # "playing" is pushed, and the read landing last stopped Turntable's record): this reading is stale
+            return
         self.set_player(st)
 
     def tick(self, force: bool = False):
@@ -376,7 +388,9 @@ class Omaspot(App):
         except Exception as e:
             self.fail(e)
             return
-        if not d:
+        # Spotify leaves an idle Connect device off this list (e.g. after Soloist restarted for an update);
+        # if Soloist answers locally it's fine: playing makes it active (Spotify.make_here) and retries.
+        if not d and not await self.soloist.now():
             self.bar.device_offline()
             self.notify(f"Device \"{config.DEVICE_NAME}\" not found. Is Soloist running? systemctl --user status soloist",
                         severity="warning", timeout=8)
@@ -387,7 +401,10 @@ class Omaspot(App):
             self.queue_panel.load()
         if self.in_focus:
             self.load_up_next()
-        if not self.shown and self.settings.notifications and shutil.which("notify-send"):
+        # notify unless you're using omaspot right now (on screen and focused): a tiled omaspot on another
+        # monitor, or one in a workspace you're not looking at, still tells you the song changed
+        using = self.shown and self.app_focused
+        if not using and self.settings.notifications and shutil.which("notify-send"):
             self.notify_song(item)
 
     @work(group="upnext", exclusive=True)
@@ -397,7 +414,17 @@ class Omaspot(App):
             items = await self.sp.queue()
         except Exception:
             return              # up next just stays as it was
-        self.canvas.set_up_next([(t.get("name", ""), artists(t)) for t in items[:3]])
+        if not items:
+            self.canvas.set_up_next([])
+            return
+        t = items[0]
+        img, url = None, pick_cover_url(t)
+        if url:
+            try:
+                img = await load_thumb(url)        # the next song's cover beside UP NEXT
+            except Exception:
+                img = None
+        self.canvas.set_up_next([(t.get("name", ""), artists(t), img)])
 
     @work(group="notify", exclusive=True)
     async def notify_song(self, item: dict):
@@ -406,7 +433,8 @@ class Omaspot(App):
         if url:
             try:
                 await load_thumb(url)
-                icon = ["-i", str(cover_path(url))]
+                # an image hint, not -i: -i is an icon *name*, and Omarchy's shell drops a path given there
+                icon = ["-h", f"string:image-path:{cover_path(url)}"]
             except Exception:
                 pass
         album = (item.get("album") or {}).get("name", "")
@@ -419,6 +447,78 @@ class Omaspot(App):
                 self.notif_id = int(out.strip())
         except (OSError, asyncio.TimeoutError):
             pass
+
+    @work(exclusive=True, group="sleeve")
+    async def fetch_sleeve(self, ctx: str | None):
+        """Turntable's sleeve: the playlist's cover while a playlist from the sidebar (made or followed) plays;
+        the song's cover then sits by the title and in the record's hole. Otherwise, or when the playlist has
+        only Spotify's automatic 4-cover mosaic, the song's cover is the sleeve (sleeve None)."""
+        pl = next((p for p in self.playlists or [] if ctx and p.get("uri") == ctx), None)
+        url = pick_image((pl or {}).get("images"), 640)
+        if url and "mosaic.scdn.co" in url:
+            url = None                     # the mosaic of album covers looks busy at sleeve size
+        img = None
+        if url:
+            try:
+                img, _ = await load_cover(url)
+            except Exception:
+                img = None
+        self.sleeve_pl = {"pl": pl, "uris": None, "total": 0, "heard": set()} if img is not None else None
+        if img is None:
+            self.canvas.set_sleeve(None)
+        else:
+            self.canvas.set_sleeve(img, pl.get("name") or "", playlist_key(pl))
+        self.sleeve_position()
+        if img is None:
+            return
+        try:                               # the playlist's order, for "12 / 48" (403 for others' playlists)
+            tracks, total = await self.sp.playlist_tracks(pl["id"], 1000)
+        except Exception:
+            return
+        if self.sleeve_pl and self.sleeve_pl["pl"] is pl:
+            self.sleeve_pl.update(uris=[t.get("uri") for t in tracks], total=total or len(tracks))
+            self.sleeve_position()
+
+    def sleeve_position(self):
+        """Turntable's "12 / 48" and progress line. In order: where the playing song sits in the playlist.
+        On shuffle that number jumps around, so it counts the playlist's songs heard since it started instead."""
+        sp, uri = self.sleeve_pl, self.player.uri
+        pos = None
+        if sp and sp["uris"] and uri in sp["uris"]:
+            sp["heard"].add(uri)
+            if self.player.shuffle:
+                pos = (min(len(sp["heard"]), sp["total"]), sp["total"])
+            else:
+                pos = (sp["uris"].index(uri) + 1, sp["total"])
+        self.canvas.set_position(pos)
+
+    def on_focus_canvas_open(self, event):
+        """A click in Turntable (sleeve, song cover, artist / album line): leave it and open that page."""
+        if event.key:
+            self.exit_focus()
+            self.go(event.key)
+
+    def on_focus_canvas_like(self, event):
+        self.toggle_like(event.uri)
+
+    def action_open_playing(self):
+        """o: open what's playing (Turntable: the sleeve's playlist, else the song's album)."""
+        key = self.canvas.open_target("sleeve")
+        if key:
+            if self.in_focus:
+                self.exit_focus()
+            self.go(key)
+
+    @work(group="liked-now", exclusive=True)
+    async def check_liked(self, uri: str):
+        """Whether the playing song is in Liked Songs, for Turntable's heart."""
+        cur = self.liked.get(uri)
+        if cur is None:
+            try:
+                cur = self.liked[uri] = (await self.sp.liked_flags([uri]))[0]
+            except Exception:
+                return
+        self.canvas.set_liked(uri, cur)
 
     @work(exclusive=True, group="cover")
     async def fetch_cover(self, url: str):
@@ -487,6 +587,8 @@ class Omaspot(App):
             self.apply_appearance()
             self.recolor()
             self.canvas.redraw()
+        else:
+            self.canvas.redraw()               # Turntable effects read the settings each frame
         for page in self.query("Preferences"):
             page.redraw()
 
@@ -553,15 +655,23 @@ class Omaspot(App):
             self.pane.show_empty(I.WARN, "Couldn't load this page", str(e)[:200])
 
     @work(group="npartist", exclusive=True)
-    async def goto_np_artist(self):
-        first = next(iter((self.player.item or {}).get("artists") or []), None)
-        if not first:
+    async def goto_np_artist(self, index: int = 0):
+        """Open the playing song's artist (index: which of its artists was clicked)."""
+        arts = [a for a in (self.player.item or {}).get("artists") or [] if a]
+        if not arts:
             return
+        first = arts[index] if 0 <= index < len(arts) else arts[0]
         if first.get("id"):          # Soloist and the Web API both give ids now; search is the last resort
             self.go(("artist", first["id"], first.get("name", "")))
             return
+        await self._goto_artist_named(first.get("name", ""))
+
+    def goto_artist_named(self, name: str):
+        self.run_worker(self._goto_artist_named(name), group="artistname", exclusive=True)
+
+    async def _goto_artist_named(self, name: str):
         try:
-            a = await self.sp.find_artist(first.get("name", ""))
+            a = await self.sp.find_artist(name)
         except Exception as e:
             self.fail(e)
             return
@@ -632,10 +742,12 @@ class Omaspot(App):
                 cur = (await self.sp.liked_flags([uri]))[0]
             self.liked[uri] = not cur
             self.pane.refresh_uri(uri)
+            self.canvas.set_liked(uri, not cur)
             await self.sp.like(uri, not cur)
         except Exception as e:
             self.liked[uri] = bool(cur)
             self.pane.refresh_uri(uri)
+            self.canvas.set_liked(uri, bool(cur))
             self.fail(e)
             return
         self.notify("Removed from Liked Songs" if cur else "Saved to Liked Songs")
@@ -664,12 +776,16 @@ class Omaspot(App):
     # has keyboard focus: Hyprland moves focus with the mouse, and pausing whenever the pointer left the window
     # stopped Turntable mid-song. Visibility comes from Hyprland (our kitty window, by KITTY_PID, on a workspace
     # a monitor is showing); without Hyprland, focus is the fallback.
+    app_focused = True                    # keyboard focus (song notifications skip only when you're using omaspot)
+
     def on_app_blur(self):
+        self.app_focused = False
         if self.ready and not self.can_see_windows():
             self.set_shown(False)
         self.check_shown()
 
     def on_app_focus(self):
+        self.app_focused = True
         if self.ready:
             self.set_shown(True)
         self.check_shown()

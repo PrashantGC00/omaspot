@@ -20,14 +20,20 @@ class Settings:
     opacity: float = 0.82           # window background opacity (kitty), 0.30–1.00
     bg: str = "theme"               # window background: "theme", "album" (follows the song) or "#rrggbb"
     # motion
-    focus_pulse: bool = True        # focus mode's album-colour wash beats with the music
+    focus_pulse: bool = True        # Turntable's music effects at all (the master switch for the ones below)
+    pulse_strength: float = 0.5     # how hard the wash and bars pulse on a beat (1.0 = the old, strongest)
+    fx_particles: bool = True       # particles rise from the bars (kick bursts, sparks, dust)
+    fx_needle: bool = True          # the tonearm tip shakes with the highs
+    fx_sparkle: bool = True         # bar caps flash white on a new peak
+    fx_drift: bool = True           # the colour wash slowly turns
+    full_wash: bool = True          # the wash covers the whole window (title bar and controls too)
     scroll_glide: bool = True       # wheel moves one row per tick (off: Textual's 2)
     # notifications
     notifications: bool = True      # desktop notification when the song changes while omaspot is hidden
     # keyboard shortcuts the user changed: {shortcut id: "key[,key]"} (keys.py has the ids and defaults)
     keys: dict = field(default_factory=dict)
 
-    LIMITS = {"opacity": (0.30, 1.00)}
+    LIMITS = {"opacity": (0.30, 1.00), "pulse_strength": (0.0, 1.0)}
 
     def clean(self) -> "Settings":
         """Clamp numbers, check colours, and reset anything of the wrong type to its default."""
