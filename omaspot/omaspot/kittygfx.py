@@ -18,6 +18,9 @@ MINI_ID = 4245         # normal mode: song cover in the player bar
 STATIC_ID = 4246       # focus mode: sleeve, big title, up next (re-sent only when they change)
 TITLE_ID = 4248        # Turntable: the big title (scrolls when it is too long)
 THUMB_ID = 4249        # Turntable: the song cover by the title while a playlist is the sleeve
+PARTS_ID = 4250        # Turntable: the particles, above the sleeve and the record (just their box)
+LYRICS_ID = 4251       # Turntable: the lyrics column (or the single line in narrow windows)
+TEXT_ID = 4252         # Turntable: artist line, playlist label, up next (stays put while the sleeve slides)
 _seq = itertools.count()
 
 
@@ -51,8 +54,35 @@ def place(write, img, x: int, y: int, cols: int, rows: int, image_id: int = IMAG
           f"\x1b8")
 
 
+def place_px(write, img, px: int, y: int, cw: float, image_id: int, z: int = -1):
+    """Like place, but at a pixel column and at the image's own size, so `move` can slide it smoothly."""
+    path = f"/dev/shm/tty-graphics-protocol-omaspot-{os.getpid()}-{image_id}-{next(_seq) % 4}.rgb"
+    with open(path, "wb") as f:
+        f.write(img.tobytes())
+    payload = base64.standard_b64encode(path.encode()).decode()
+    w, h = img.size
+    col, off = _column(px, cw)
+    write(f"\x1b7\x1b[{y + 1};{col + 1}H\x1b_Ga=T,f={32 if img.mode == 'RGBA' else 24},t=t,s={w},v={h},"
+          f"i={image_id},p=1,X={off},z={z},C=1,q=2;{payload}\x1b\\\x1b8")
+
+
+def move(write, places, cw: float):
+    """Move images kitty already has, all in the same screen update: [(image_id, px, row, z)]. Nothing is resent."""
+    out = []
+    for image_id, px, y, z in places:
+        col, off = _column(px, cw)
+        out.append(f"\x1b[{y + 1};{col + 1}H\x1b_Ga=p,i={image_id},p=1,X={off},z={z},C=1,q=2\x1b\\")
+    write("\x1b[?2026h\x1b7" + "".join(out) + "\x1b8\x1b[?2026l")
+
+
+def _column(px: int, cw: float):
+    """A pixel position as (cell, pixels into that cell)."""
+    col = max(0, int(px // cw))
+    return col, max(0, int(px - col * cw))
+
+
 def clear(write):
-    for image_id in (IMAGE_ID, BARS_ID, STATIC_ID, TITLE_ID, THUMB_ID):
+    for image_id in (IMAGE_ID, BARS_ID, STATIC_ID, TITLE_ID, THUMB_ID, PARTS_ID, LYRICS_ID, TEXT_ID):
         write(f"\x1b_Ga=d,d=I,i={image_id},q=2\x1b\\")
 
 

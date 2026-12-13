@@ -20,8 +20,9 @@ from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.geometry import Region
 from textual.widgets import Button, Input, ListView, Static
+from textual.widgets._toast import Toast, ToastRack
 
-from . import config, covers, keys, kittygfx, settings, views, window
+from . import config, covers, keys, kittygfx, lyrics, settings, views, window
 from . import icons as I
 from . import theme as T
 from .api import ApiError, Spotify
@@ -34,7 +35,7 @@ from .pics import Pics
 from .soloist import Soloist
 from .state import PlayerState, progress_from
 from .theme import C
-from .util import artists, pick_image, web_link
+from .util import artists, pick_image, plain, web_link
 from .widgets import Help, IconButton, Menu
 
 DIVIDER = "─" * 30
@@ -58,6 +59,7 @@ class Omaspot(App):
         self.theme_bg = C.bg                  # the theme's own background (C.bg may be overridden)
         self.soloist = Soloist()
         self.sp = Spotify(self.soloist)
+        self.sp.on_revive = lambda: self.notify("Spotify lost this computer. Reconnecting, a few seconds…", timeout=6)
         self.pics = Pics(self)
         self.player = PlayerState()
         self.volume_pct = 40
@@ -72,6 +74,7 @@ class Omaspot(App):
         self.sleeve_for = None                # (context uri, playlists loaded) Turntable's sleeve was picked for
         self.sleeve_pl = None                 # the playlist Turntable's sleeve shows (its uris for "12 / 48")
         self.palette = list(DEFAULT_PALETTE)  # the playing song's cover colours (Home's wash, focus mode)
+        self.lyrics_for = None                # uri Turntable's lyrics were looked up for
         self.last_uri = None
         self.notif_id = None
         self.art_rows = 8
@@ -109,6 +112,7 @@ class Omaspot(App):
         self.bar, self.focus_view, self.canvas = q(PlayerBar), q(FocusView), q(FocusCanvas)
         self.search = q("#search", Input)
         self.transports = (self.bar.query_one(Transport), self.focus_view.query_one(Transport))
+        self.canvas.clock = lambda: self.player.position()      # the lyrics follow the playback position
         for t in self.transports:
             t.tick(0, 0, True)
         self.show_volume(self.volume_pct, True)
@@ -135,9 +139,34 @@ class Omaspot(App):
         # Kitty covers are placed inside the same synchronized update as the frame's text, so they move with
         # the page; placed after it, they trailed the text by a frame and scrolling looked choppy.
         # (_end_update is Textual's private hook that closes a frame's sync block; checked on Textual 8.2.)
-        if self.ready and self.pics.dirty:
-            self.pics.sync()
+        if self.ready:
+            cards = self.card_regions()
+            if cards != self.pics.cards:            # a message came or went: cut the covers around it
+                self.pics.cards, self.pics.dirty = cards, True
+            if self.pics.dirty:
+                self.pics.sync()
         super()._end_update()
+
+    def card_regions(self) -> tuple:
+        """Where message cards are right now."""
+        rack = next((w for w in self.screen.children if isinstance(w, ToastRack)), None)
+        if rack is None or not rack.children:
+            return ()
+        seen = self.screen._compositor.visible_widgets
+        return tuple(seen[t][0] for t in rack.query(Toast) if t in seen)
+
+    def notify(self, message: str, *, title: str = "", severity="information", timeout=None, markup: bool = False):
+        """A message card above the player bar (omaspot.tcss: Toast), with an icon in the album accent. A new plain
+        message replaces the last one, so toggling something doesn't stack cards; warnings and errors stay."""
+        icon, colour = {"warning": (I.WARN, C.warn), "error": (I.WARN, C.bad)}.get(severity, (I.INFO, C.acc))
+        text = message if markup else plain(message)
+        super().notify(f"[{colour}]{icon}[/]  {text}", title=title, severity=severity, timeout=timeout, markup=True)
+
+    def _on_notify(self, event):
+        # runs before Textual's own handler, which then adds the new message (so no super() call)
+        if event.notification.severity == "information":
+            for old in [n for n in self._notifications if n.severity == "information"]:
+                self._unnotify(old, refresh=False)
 
     async def on_unmount(self):
         await self.sp.close()
@@ -149,7 +178,7 @@ class Omaspot(App):
     def fail(self, e: Exception):
         if isinstance(e, ApiError):
             if e.status == 404 and "device" in e.message.lower():
-                self.notify(f"{config.DEVICE_NAME} isn't online. Check: systemctl --user status soloist", severity="error")
+                self.notify(f"{config.DEVICE_NAME} isn't online. Try: systemctl --user restart soloist", severity="error")
             elif e.status == 403:
                 self.notify(f"Spotify refused that: {e.message}", severity="warning")
             else:
@@ -188,6 +217,7 @@ class Omaspot(App):
                 self.song_changed(st.item)
             self.last_uri = st.uri
             self.check_liked(st.uri)
+        self.update_lyrics()
         self.sleeve_position()                       # cheap; follows song changes and the shuffle button
         self.pane.mark_playing(st.uri)
         self.pane.refresh_num(self.pane.marked)      # its hover button follows play / pause
@@ -498,6 +528,46 @@ class Omaspot(App):
             self.exit_focus()
             self.go(event.key)
 
+    def update_lyrics(self):
+        """Turntable's lyrics for the playing song. Songs are looked up only while Turntable is open and
+        lyrics are on; without timed lyrics the view stays as it is without them."""
+        item = self.player.item
+        if not (self.settings.lyrics and self.in_focus and self.canvas.gfx and item):
+            self.lyrics_for = None
+            self.canvas.set_lyrics(None)
+        elif item.get("uri") != self.lyrics_for:
+            self.lyrics_for = item.get("uri")
+            self.canvas.set_lyrics(None, loading=True)
+            self.fetch_lyrics(item)
+
+    @work(group="lyrics", exclusive=True)
+    async def fetch_lyrics(self, item: dict):
+        try:
+            found = await lyrics.load(item)
+        except Exception:
+            found = None                             # offline or LRCLIB is down: no lyrics this time
+        if self.lyrics_for == item.get("uri"):       # still that song, still wanted
+            self.canvas.set_lyrics(found)
+
+    def action_lyrics(self):
+        self.set_pref("lyrics", not self.settings.lyrics)
+        self.notify("Lyrics on" if self.settings.lyrics else "Lyrics off", timeout=2)
+
+    def action_karaoke(self):
+        """k: words light up as they're sung. Turning it on also turns lyrics on."""
+        on = not (self.settings.karaoke and self.settings.lyrics)
+        self.set_pref("karaoke", on)
+        if on and not self.settings.lyrics:
+            self.set_pref("lyrics", True)
+        lyr = self.canvas.lyrics
+        note = " (this song only has line timings)" if on and lyr is not None and not lyr.words else ""
+        self.notify(f"Karaoke {'on' if on else 'off'}{note}", timeout=3 if note else 2)
+
+    def on_focus_canvas_seek(self, event):
+        """A lyric line was clicked: play from there."""
+        if self.has_song():
+            self.seek_to(event.ms)
+
     def on_focus_canvas_like(self, event):
         self.toggle_like(event.uri)
 
@@ -588,6 +658,8 @@ class Omaspot(App):
             self.recolor()
             self.canvas.redraw()
         else:
+            if key == "lyrics":
+                self.update_lyrics()
             self.canvas.redraw()               # Turntable effects read the settings each frame
         for page in self.query("Preferences"):
             page.redraw()
@@ -844,6 +916,7 @@ class Omaspot(App):
         self.pics.sync()          # removes the normal-mode covers
         self.tick(force=True)
         self.load_up_next()
+        self.update_lyrics()
         await self.canvas.activate()
 
     @work(group="focus")

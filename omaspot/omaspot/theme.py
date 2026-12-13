@@ -12,6 +12,7 @@ COLORS = Path.home() / ".local/state/omarchy/current/theme/colors.toml"
 SOLITUDE = {
     "bg": "#101315", "panel": "#0c0e10", "sel": "#343d41", "fg": "#cacccc", "dim": "#4b4e55",
     "soft": "#a5aeb4", "accent": "#798186", "hi": "#d9dbdc", "border": "#a8adb0", "theme_accent": "#c98b4b",
+    "warn": "#c9c2b4", "bad": "#de6145",
 }
 
 
@@ -52,6 +53,8 @@ def load() -> dict:
         "hi": mix(c.get("bright_foreground", fg), "#ffffff", 0.25),
         "border": c.get("light_foreground", fg),
         "theme_accent": c.get("accent", SOLITUDE["theme_accent"]),
+        "warn": c.get("bright_yellow", SOLITUDE["warn"]),
+        "bad": c.get("bright_red", SOLITUDE["bad"]),
     }
 
 
@@ -104,7 +107,7 @@ class Colors:
         return dict(vbg=self.bg, vpanel=self.panel, vsel=self.sel, vfg=self.fg, vdim=self.dim, vsoft=self.soft,
                     vaccent=self.accent, vhi=self.hi, vborder=self.border, vacc=self.acc,
                     vaccfg=on_accent(self.acc, self.bg, self.hi), vaccbg=mix(self.bg, self.acc, 0.28),
-                    vaccdim=mix(self.bg, self.acc, 0.65), vhover=mix(self.bg, self.sel, 0.6))
+                    vbad=self.bad, vaccdim=mix(self.bg, self.acc, 0.65), vhover=mix(self.bg, self.sel, 0.6))
 
 
 C = Colors()

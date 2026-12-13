@@ -2,7 +2,7 @@ import unittest
 
 from textual.geometry import Region
 
-from omaspot.pics import parts_outside
+from omaspot.pics import parts_around, parts_outside
 
 
 class PartsOutsideTests(unittest.TestCase):
@@ -28,6 +28,12 @@ class PartsOutsideTests(unittest.TestCase):
         parts = parts_outside(v, Region(15, 5, 20, 8))     # covers the top-right corner
         self.assertEqual(self.area(parts), 100 - 5 * 3)
         self.assertEqual(parts_outside(v, Region(0, 0, 50, 50)), [])
+
+    def test_around_a_menu_and_cards(self):
+        v, menu, card = Region(0, 0, 20, 10), Region(2, 2, 5, 3), Region(15, 8, 10, 3)
+        parts = parts_around(v, (menu, card))
+        self.assertEqual(self.area(parts), 200 - 15 - 5 * 2)
+        self.assertEqual(parts_around(v, (None,)), [v])
 
 
 if __name__ == "__main__":

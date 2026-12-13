@@ -33,6 +33,17 @@ class Soloist:
             raise
         return proc.returncode, data
 
+    async def restart(self) -> bool:
+        """Restart the Soloist user service (its only cure once Spotify has lost it, see Spotify.revive)."""
+        self.active = False
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "systemctl", "--user", "restart", "soloist.service",
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            return await asyncio.wait_for(proc.wait(), 30) == 0
+        except (OSError, asyncio.TimeoutError):
+            return False
+
     async def ctl(self, *args) -> bool:
         """A control command; False if Omarchy isn't the active device or it failed (caller falls back)."""
         if not self.active:

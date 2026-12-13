@@ -13,6 +13,7 @@ Everything is flat: no shadow, glow or bevel. Geometry comes from layout(), shar
 """
 import math
 import random
+import subprocess
 from dataclasses import dataclass
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
@@ -57,12 +58,22 @@ class Layout:
     bx1: float
     text_y: float      # title block top
     right: float       # right edge of the sleeve + record group
+    lyr: tuple | None = None   # lyrics area (x0, y0, x1, y1) while they show
+    lyr_column: bool = False   # a column right of the record; else one line under the bars (narrow windows)
 
 
-def layout(FW: int, FH: int, ch: float | None = None) -> Layout:
+LYRIC_ROW = 1.7                 # rows the single lyric line takes under the bars
+
+
+def layout(FW: int, FH: int, ch: float | None = None, lyrics: float = 0.0,
+           lyr_width: float | None = None) -> Layout:
     """Everything centred in the canvas, by what you see:
     horizontally the sleeve's left edge to the record's right edge (the thin tonearm may stick out a little);
-    vertically the stack of sleeve, bars (with their reflection) and the title / up-next block."""
+    vertically the stack of sleeve, bars (with their reflection) and the title / up-next block.
+    lyrics (0..1, eased while they come and go) makes room for them: the group slides left and they get a
+    column beside the record; when the window is too narrow for one, they get a line under the bars,
+    the sleeve and bars moving up for it. The title block never moves: it's drawn with the layout without lyrics.
+    lyr_width = the words' real width, so the group is centred by what you see (None: the most there is)."""
     ch = ch or FH / 34
     gap = FH * 0.03
     text_h = ch * TEXT_ROWS                # title, artist, then UP NEXT + the next song, stacked
@@ -70,20 +81,38 @@ def layout(FW: int, FH: int, ch: float | None = None) -> Layout:
     bars_h = band_h * 1.45                 # bars above the centre line + their reflection below it
     S = min(FH * 0.62, FW * 0.37, FH * 0.92 - (gap * 2 + bars_h + text_h))   # was 0.50 / 0.30 / 0.94
     S = max(S, ch * 4)
+    lyr, lyr_gap, lyr_w, row = None, 0.0, 0.0, 0.0
+    S0 = S
+    if lyrics > 0:
+        # the group is 1.54 S wide (below); the tonearm sticks out a little into the gap
+        lyr_gap = ch * 2 + S * 0.08
+        lyr_w = min(FW * 0.42, ch * 30, FW * 0.92 - S * 1.54 - lyr_gap)
+        if lyr_w < ch * 13:                # too narrow: one line, below the bars
+            lyr_gap = lyr_w = 0.0
+            row = ch * LYRIC_ROW * lyrics
+        elif lyr_width is not None:
+            lyr_w = min(lyr_w, max(lyr_width, ch * 8))
+    base = max(FH * 0.02, (FH - (S0 + gap + bars_h + gap + text_h)) / 2) + S0 + gap + bars_h + gap      # title block top
+    if row:                                # what's above the title moves up, smaller if it must
+        S = max(ch * 3, min(S, base - row - gap * 2 - bars_h - FH * 0.02))
     R = S * 0.46
     off = S * 0.58                         # record centre, right of the sleeve's centre: it's pulled half out
     visible_w = S / 2 + off + R            # sleeve left edge → record right edge
-    sx = (FW - visible_w) / 2
-    total_h = S + gap + bars_h + gap + text_h
-    sy = max(FH * 0.02, (FH - total_h) / 2)
+    sx = (FW - visible_w - (lyr_gap + lyr_w) * lyrics) / 2
+    sy = max(FH * 0.02, base - row - gap - bars_h - gap - S)
     cx, cy = sx + S / 2 + off, sy + S / 2
     pivot = (cx + R * 1.05, cy - R * 0.92)
     on = (cx + R * 0.50, cy + R * 0.30)
     rest = (pivot[0] + R * 0.10, pivot[1] + R * 1.05)
     band_y = sy + S + gap + band_h         # the bars' centre line
-    text_y = sy + S + gap + bars_h + gap
+    text_y = base
+    if lyr_w:
+        lyr = (cx + R + lyr_gap, sy, cx + R + lyr_gap + lyr_w, sy + S)
+    elif lyrics > 0:
+        x0 = (FW - S0 * 1.54) / 2          # in line with the title
+        lyr = (x0, text_y - row - gap * 0.5, FW - x0, text_y - row - gap * 0.5 + ch * 1.4)
     return Layout(FW, FH, sx, sy, S, cx, cy, R, R * 0.30, pivot, on, rest,
-                  band_y, band_h, FW * 0.06, FW * 0.94, text_y, cx + R)
+                  band_y, band_h, FW * 0.06, FW * 0.94, text_y, cx + R, lyr, bool(lyr_w))
 
 
 # ---------------- 1. backdrop + bars ----------------
@@ -224,6 +253,33 @@ class Fx:
         """The tonearm tip shaking with the highs (hi-hats, cymbals)."""
         a = min(1.0, self.high * 2.5) * ch * 0.09
         return (self.rng.uniform(-a, a), self.rng.uniform(-a, a))
+
+
+def particles_layer(L: "Layout", fx: Fx, cw: float, ch: float, scale: float = 0.25):
+    """The particles as their own small image over just the cells they're in, so Turntable can put them above
+    the sleeve and the record: (image, (col, row, cols, rows)) in canvas cells, or None when there are none.
+    Same look as before: 1 or 2 quarter-res pixels each, popping in and fading out."""
+    pts = []
+    for x, y, _vx, _vy, _ph, age, life, col, size, _w in fx.parts:
+        t = age / life
+        a = int(220 * (1 - t) if t > 0.15 else 220 * t / 0.15)
+        if a > 3:
+            pts.append((x, y, size, col + (a,)))
+    if not pts:
+        return None
+    px = 1 / scale                                     # one particle pixel in canvas pixels
+    x0 = min(p[0] for p in pts); y0 = min(p[1] for p in pts)
+    x1 = max(p[0] + p[2] * px for p in pts); y1 = max(p[1] + p[2] * px for p in pts)
+    c0, r0 = max(0, int(x0 // cw)), max(0, int(y0 // ch))
+    c1, r1 = int(math.ceil(x1 / cw)), int(math.ceil(y1 / ch))
+    if c1 <= c0 or r1 <= r0:
+        return None
+    img = Image.new("RGBA", (max(1, int((c1 - c0) * cw * scale)), max(1, int((r1 - r0) * ch * scale))), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    for x, y, size, fill in pts:
+        qx, qy = int((x - c0 * cw) * scale), int((y - r0 * ch) * scale)
+        d.rectangle([qx, qy, qx + size - 1, qy + size - 1], fill=fill)
+    return img, (c0, r0, c1 - c0, r1 - r0)
 
 
 def paint_dust(img: Image.Image, L: "Layout", fx: Fx, palette, scale: float):
@@ -582,16 +638,18 @@ def targets(L: Layout, ch: float, thumb: bool, sub: str, artist: str, heart: boo
 
 
 def paint_static(L: Layout, cw: float, ch: float, cover, title: str, sub: str, up_next, colors,
-                 sleeve=None, playlist: str = "", position=None, liked=None, hint: str = "") -> Image.Image:
+                 sleeve=None, playlist: str = "", position=None, liked=None, hint: str = "",
+                 part: str = "all") -> Image.Image:
     """Full-resolution layer: the sleeve (flat), the big title and artist, and up next.
     The sleeve is the cover, or the playlist's cover (sleeve) with "PLAYLIST · name · 12 / 48" over the text
     block and a thin progress line under the sleeve; the song's cover then sits by the title (its own layer,
     paint_thumb). position = (i, n); liked = True / False / None (unknown: no heart); hint = a caption
-    shown on the sleeve while the mouse is over it ("Open playlist")."""
+    shown on the sleeve while the mouse is over it ("Open playlist").
+    part: "sleeve" or "text" draws just that: the sleeve slides for lyrics, the text stays put."""
     hi, soft, acc, dim = colors
     img = Image.new("RGBA", (L.FW, L.FH), (0, 0, 0, 0))
     side = int(L.S)
-    front = sleeve if sleeve is not None else cover
+    front = None if part == "text" else sleeve if sleeve is not None else cover
     if front is not None and side > 8:                 # nothing playing: no placeholder sleeve
         img.paste(front.resize((side, side), Image.LANCZOS), (int(L.sx), int(L.sy)))
     thumb = sleeve is not None and cover is not None
@@ -605,11 +663,13 @@ def paint_static(L: Layout, cw: float, ch: float, cover, title: str, sub: str, u
         ImageDraw.Draw(chip).rounded_rectangle([hx, hy, hx + hw, hy + hh], radius=hh / 2, fill=(10, 11, 12, 190))
         img.alpha_composite(chip)
         d.text((hx + pad, hy + (hh - ch * 0.66) / 2 - ch * 0.08), hint, font=hf, fill=hi)
-    if sleeve is not None and position and position[1]:     # the playlist's progress, a thin line under the sleeve
+    if part != "text" and sleeve is not None and position and position[1]:     # the playlist's progress, a thin line under the sleeve
         ly0 = L.sy + L.S + ch * 0.35
         lh = max(2.0, ch * 0.12)
         d.rectangle([L.sx, ly0, L.sx + L.S, ly0 + lh], fill=_rgba(soft, 60))
         d.rectangle([L.sx, ly0, L.sx + L.S * position[0] / position[1], ly0 + lh], fill=acc)
+    if part == "sleeve":
+        return img
     if sleeve is not None and playlist:                # in the gap between the bars' reflection and the title
         lab = font(ch * 0.62, bold=True)
         ly = L.text_y - ch * 0.8
@@ -653,6 +713,172 @@ def paint_static(L: Layout, cw: float, ch: float, cover, title: str, sub: str, u
             a_x = dot_x + line.getlength("• ")
             d.text((a_x, yy), fit(artist, line, ux + uw - a_x), font=line, fill=soft)   # dim vanished on the see-through window
     return img
+
+
+# ---------------- 4. lyrics ----------------
+BREAK = "\uf001"                # an instrumental break: a music note
+
+
+def lyric_font(lines, size: float):
+    """The bold UI font, or one that has the song's script (JetBrains Mono has no Japanese, Korean, …)."""
+    ch = next((c for _ms, t in lines for c in t if ord(c) >= 0x0590 and not 0x1E00 <= ord(c) < 0x2E80), None)
+    if ch is None:
+        return font(size, bold=True)
+    key = ("script", ord(ch), max(6, int(size)))
+    if key not in _fonts:
+        _fonts[key] = font(size, bold=True)
+        try:
+            out = subprocess.run(["fc-list", f":charset={ord(ch):x}", "file", "index", "style"], capture_output=True,
+                                 text=True, timeout=3).stdout.splitlines()
+            out.sort(key=lambda s: ("Bold" not in s, "Sans" not in s, s))
+            path, rest = out[0].split(":", 1)
+            index = int(rest.split("index=")[1].split(":")[0]) & 0xFFFF
+            _fonts[key] = ImageFont.truetype(path, key[2], index=index)
+        except (OSError, IndexError, ValueError, subprocess.SubprocessError):
+            pass
+    return _fonts[key]
+
+
+def wrap(text: str, f, width: float) -> list[str]:
+    """Break a line to fit a pixel width: between words, or inside one that is too long (or has no spaces)."""
+    rows, row = [], ""
+    for word in text.split():
+        if row and f.getlength(f"{row} {word}") > width:
+            rows.append(row)
+            row = word
+        else:
+            row = f"{row} {word}" if row else word
+        while f.getlength(row) > width and len(row) > 1:
+            n = next((i for i in range(len(row) - 1, 1, -1) if f.getlength(row[:i]) <= width), 1)
+            rows.append(row[:n])
+            row = row[n:]
+    return rows + [row] if row else rows
+
+
+def lyric_rows(lines, f, width: float):
+    """Every line wrapped into one even list of rows: ([(line, text)], [each line's first row], widest row in px)."""
+    rows, first = [], []
+    for i, (_ms, text) in enumerate(lines):
+        first.append(len(rows))
+        rows += [(i, r) for r in wrap(text, f, width) or [BREAK]]
+    return rows, first, max((f.getlength(r) for _i, r in rows), default=0.0)
+
+
+def lyric_grid(L: Layout, ch: float):
+    """(rows shown, row height): evenly spaced from the record's top to its bottom; an odd number, so there is
+    a middle row level with the record's centre."""
+    n = max(3, round(2 * L.R / (ch * 1.7)))
+    n -= 1 - n % 2
+    return n, 2 * L.R / n
+
+
+_masks: dict = {}
+
+
+def _row_mask(text: str, f):
+    """(a row's letters as a mask, its top relative to the middle of the row). Cached: drawing the text
+    itself is the slow part, and the same rows are drawn again in every frame of a glide or fade."""
+    key = (text, id(f))
+    m = _masks.get(key)
+    if m is None:
+        if len(_masks) > 600:
+            _masks.clear()
+        x0, y0, x1, y1 = f.getbbox(text, anchor="lm")
+        mask = Image.new("L", (max(1, math.ceil(x1)), max(1, math.ceil(y1 - y0))), 0)
+        ImageDraw.Draw(mask).text((0, -y0), text, font=f, fill=255, anchor="lm")
+        m = _masks[key] = (mask, y0)
+    return m
+
+
+def _draw_row(img, text: str, f, x: int, mid: float, fill, sung_fill=None, sung: float = 0.0):
+    """One row of lyrics, its middle at `mid`. sung_fill colours its first `sung` letters (karaoke)."""
+    mask, dy = _row_mask(text, f)
+    parts = [(fill, 0, mask.width)]
+    if sung_fill is not None:
+        split, left = 0.0, sung                        # letters sung → a pixel column in this row
+        for i, c in enumerate(text):
+            if left <= 0:
+                break
+            if not c.isspace():
+                x0, x1 = f.getlength(text[:i]), f.getlength(text[:i + 1])
+                split, left = x0 + (x1 - x0) * min(1.0, left), left - 1
+        cut = min(mask.width, round(split)) if left <= 0 else mask.width
+        parts = [(sung_fill, 0, cut), (fill, cut, mask.width)]
+    y = round(mid + dy)
+    top = max(0, -y)                                   # a row sliding past the image's top
+    for colour, a, b in parts:
+        b = min(b, img.width - x)
+        if b <= a or y >= img.height or top >= mask.height:
+            continue
+        m = mask.crop((a, top, b, mask.height))
+        tile = Image.new("RGBA", m.size, colour[:3] + (0,))
+        tile.putalpha(m.point([v * colour[3] // 255 for v in range(256)]))
+        img.alpha_composite(tile, (x + a, y + top))
+
+
+def static_box(L: Layout, cw: float):
+    """(first pixel, width) of the sleeve + type layer: just the columns it draws in."""
+    x0 = int(L.sx // cw * cw)
+    return x0, min(L.FW, math.ceil(L.right + cw)) - x0
+
+
+def lyrics_box(L: Layout, cw: float, ch: float):
+    """The cells the lyrics cover: (col, row, cols, rows), inside the canvas."""
+    x0, y0, x1, y1 = L.lyr
+    c0, r0 = int(x0 // cw), max(0, int(y0 // ch))
+    c1, r1 = min(math.ceil(x1 / cw), int(L.FW // cw)), min(math.ceil(y1 / ch), int(L.FH // ch))
+    return c0, r0, max(1, c1 - c0), max(1, r1 - r0)
+
+
+def paint_lyrics(L: Layout, box, cw: float, ch: float, lines, rows, first, f, pos: float, colors,
+                 alpha: float = 1.0, hover: int | None = None, sung=None):
+    """(image, [(y0, y1, line)] for clicks). pos is the current line, fractional while it glides to the next.
+    The rows always fill the record's height: the current line is bright and level with the record's centre,
+    except near the song's start and end, where the column stays full and the bright line moves instead.
+    sung = (line, letters sung) while karaoke runs: that line lights up letter by letter."""
+    hi, soft = colors
+    c0, r0, cols, nrows = box
+    img = Image.new("RGBA", (int(round(cols * cw)), int(round(nrows * ch))), (0, 0, 0, 0))
+    ox, oy = c0 * cw, r0 * ch
+    x0, y0, x1, y1 = L.lyr
+    if not L.lyr_column:                                # narrow window: just the current line
+        i = round(pos)
+        if i >= 0:
+            text, bright = fit(lines[i][1] or BREAK, f, x1 - x0), _rgba(hi, int(255 * alpha))
+            if sung and sung[0] == i:
+                _draw_row(img, text, f, int(x0 - ox), y0 - oy + ch * 0.6, _rgba(soft, int(165 * alpha)), bright, sung[1])
+            else:
+                _draw_row(img, text, f, int(x0 - ox), y0 - oy + ch * 0.6, bright)
+        return img, []
+    n, pitch = lyric_grid(L, ch)
+    at = max(0.0, min(len(first) - 1, pos))
+    i0 = int(at)
+    i1 = min(i0 + 1, len(first) - 1)
+    cur = first[i0] + (first[i1] - first[i0]) * (at - i0)            # the current line's first row
+    last = len(rows) - n                                             # scrolled this far, the last row is at the bottom
+    scroll = min(max(cur - n // 2, 0.0), last) if last > 0 else last / 2     # a short song is centred
+    hits = []
+    for k in range(max(0, int(scroll) - 1), min(len(rows), int(scroll) + n + 2)):
+        i, text = rows[k]
+        slot = k - scroll                                            # 0 = the top row, n - 1 = the bottom one
+        fade = min(1.0, 1 + slot, n - slot)                          # sliding in or out at the ends
+        # the outer rows are dimmer only where more lyrics follow
+        fade *= 1 - 0.6 * max(0.0, 1 - max(0.0, slot) / 2) * min(1.0, max(0.0, scroll))
+        fade *= 1 - 0.6 * max(0.0, 1 - max(0.0, n - 1 - slot) / 2) * min(1.0, max(0.0, last - scroll))
+        if fade <= 0.03:
+            continue
+        on = 1.0 if i == hover else max(0.0, 1 - abs(i - pos))       # how much it's the current line
+        s, h = _rgba(soft, 0), _rgba(hi, 0)
+        shade = lambda on: tuple(int(s[c] + (h[c] - s[c]) * on) for c in range(3)) \
+            + (int(255 * alpha * fade * (0.62 + 0.38 * on)),)
+        cy = L.cy - L.R + (slot + 0.5) * pitch
+        if sung and sung[0] == i:                                    # karaoke: the letters of earlier rows are done
+            before = sum(len("".join(rows[j][1].split())) for j in range(first[i], k))
+            _draw_row(img, text, f, int(x0 - ox), cy - oy, shade(on * 0.15), shade(on), sung[1] - before)
+        else:
+            _draw_row(img, text, f, int(x0 - ox), cy - oy, shade(on))
+        hits.append((cy - pitch / 2, cy + pitch / 2, i))
+    return img, hits
 
 
 def _rgba(hex_colour: str, a: int):

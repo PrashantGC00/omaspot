@@ -11,7 +11,7 @@
 # · 4 connect Soloist (API key, pairing, optional firewall rules) · 5 sign in to Spotify · 6 final check.
 #
 # What step 3 sets up:
-#   packages   python-textual python-httpx python-pillow python-dbus-fast kitty cava jq (only missing ones)
+#   packages   python-textual python-httpx python-pillow python-dbus-fast python-yaml kitty cava jq (only missing ones)
 #   commands   ~/.local/bin/{omaspot, omaspot-overlay, soloist-update}   (omaspot and soloist-update link here)
 #   soloist    downloads the official build if it isn't installed (soloist-update)
 #   services   soloist, soloist-mpris (media keys / MPRIS), soloist-update.timer (weekly; also on exit 10)
@@ -171,7 +171,7 @@ install_files() {
 
     # ---- packages ----
     need=()
-    for p in python-textual python-httpx python-pillow python-dbus-fast kitty cava jq; do
+    for p in python-textual python-httpx python-pillow python-dbus-fast python-yaml kitty cava jq; do
         pacman -Q "$p" >/dev/null 2>&1 || need+=("$p")
     done
     if [ ${#need[@]} -gt 0 ]; then

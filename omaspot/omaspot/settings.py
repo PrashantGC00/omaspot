@@ -27,6 +27,8 @@ class Settings:
     fx_sparkle: bool = True         # bar caps flash white on a new peak
     fx_drift: bool = True           # the colour wash slowly turns
     full_wash: bool = True          # the wash covers the whole window (title bar and controls too)
+    lyrics: bool = False            # timed lyrics in Turntable (off: nothing is sent to lrclib.net)
+    karaoke: bool = True            # words light up as they're sung (songs with word timings; needs lyrics on)
     scroll_glide: bool = True       # wheel moves one row per tick (off: Textual's 2)
     # notifications
     notifications: bool = True      # desktop notification when the song changes while omaspot is hidden

@@ -294,6 +294,224 @@ class SceneCentringTests(unittest.TestCase):
             self.assertAlmostEqual(L.cy, L.sy + L.S / 2)                            # record centred on the sleeve
 
 
+class MessageTests(unittest.TestCase):
+    def test_titles_with_brackets_stay_whole(self):
+        from textual.content import Content
+        from omaspot.util import plain
+        for t in ("Song [Live] [/b]", "[red]x", "[Remix]", "a ] b [", "[[x]]", "back\\slash", "end\\"):
+            self.assertEqual(Content.from_markup("[#ffffff]i[/]  " + plain(t)).plain, "i  " + t)
+
+
+class LyricsTests(unittest.TestCase):
+    ITEM = {"uri": "spotify:track:abc", "name": "Song (with Someone)", "artists": [{"name": "Band"}],
+            "album": {"name": "Album"}, "duration_ms": 200_000}
+
+    def test_parse_and_index(self):
+        from omaspot.lyrics import Lyrics, parse_lrc
+        lines = parse_lrc("[ar:Band]\n[00:10.50] one\n[00:20.00][01:00.00] two\n[00:30.00]\nno time")
+        self.assertEqual(lines, ((10500, "one"), (20000, "two"), (30000, ""), (60000, "two")))
+        lyr = Lyrics("u", lines)
+        self.assertEqual([lyr.index(ms) for ms in (0, 10500, 29999, 30000, 999999)], [-1, 0, 1, 2, 3])
+        self.assertEqual(parse_lrc("[offset:+500]\n[00:10.00] a"), ((9500, "a"),))
+        for none in (None, "", "just words", "[00:01.00]"):
+            self.assertEqual(parse_lrc(none), ())
+
+    def test_pick_wants_the_same_version(self):
+        from omaspot.lyrics import pick
+        rows = [{"duration": 240, "syncedLyrics": "x"}, {"duration": 202, "syncedLyrics": "y"},
+                {"duration": 200, "syncedLyrics": None}]
+        self.assertEqual(pick(rows, 200)["syncedLyrics"], "y")
+        self.assertIsNone(pick(rows[:1], 200))
+
+    def test_load_caches_hits_and_misses_but_not_errors(self):
+        import asyncio
+        import tempfile
+        from omaspot import lyrics
+        calls, answer = [], {}
+
+        async def ask(path, params):
+            calls.append(path)
+            if isinstance(answer.get(path), Exception):
+                raise answer[path]
+            return answer.get(path)
+        old = lyrics.DIR, lyrics._ask
+        load = lambda item=self.ITEM: asyncio.run(lyrics.load(item))
+        with tempfile.TemporaryDirectory() as d:
+            lyrics.DIR, lyrics._ask = Path(d) / "l", ask
+            try:
+                answer["get"] = OSError("offline")
+                self.assertRaises(OSError, load)
+                answer["get"] = {"syncedLyrics": None, "plainLyrics": "untimed"}     # untimed only: none
+                self.assertIsNone(load())
+                n = len(calls)
+                self.assertIsNone(load())                                            # the miss is remembered
+                self.assertEqual(len(calls), n)
+                answer["search"] = [{"duration": 201, "syncedLyrics": "[00:01.00] hi"}]
+                other = {**self.ITEM, "uri": "spotify:track:def"}
+                self.assertEqual(load(other).lines, ((1000, "hi"),))
+                n = len(calls)
+                self.assertEqual(load(other).lines, ((1000, "hi"),))
+                self.assertEqual(len(calls), n)
+                self.assertIsNone(load({**self.ITEM, "uri": "spotify:episode:x"}))   # never looked up
+                self.assertEqual(len(calls), n)
+            finally:
+                lyrics.DIR, lyrics._ask = old
+
+    def test_karaoke_words(self):
+        from omaspot import scene
+        from omaspot.lyrics import Lyrics, has_words, parse_words
+        doc = """lines:
+- text: No, 505 don't
+  start_ms: 1000
+  end_ms: 3000
+  words:
+  - text: 'No, '
+    start_ms: 1000
+  - text: '505 '
+    start_ms: 1500
+  - text: 'don''t'
+    start_ms: 2000
+- text: no words here
+  start_ms: 9000
+"""
+        lines, words = parse_words(doc)
+        self.assertEqual(lines, ((1000, "No, 505 don't"), (3000, ""), (9000, "no words here")))      # 6 s of silence
+        self.assertEqual(words, (((1000, 1500, 3), (1500, 2000, 3), (2000, 3000, 5)), None, None))
+        lyr = Lyrics("u", lines, words)
+        self.assertEqual([lyr.sung(0, ms) for ms in (900, 1250, 1500, 2500, 9999)], [0, 1.5, 3, 8.5, 11])
+        self.assertIsNone(lyr.sung(1, 5000))
+        self.assertIsNone(lyr.sung(-1, 0))
+        for bad in (None, "", "words: [", "words: 3", "lines: 5\nwords: x"):
+            self.assertEqual(parse_words(bad), ((), ()))
+        self.assertFalse(has_words({"syncedLyrics": "x", "lyricsfile": None}))
+        # more of the row is bright the more is sung; nothing else changes shape
+        from PIL import Image
+        f, bright = scene.font(20, True), []
+        for n in (0, 4, 11):
+            img = Image.new("RGBA", (300, 40), (0, 0, 0, 0))
+            scene._draw_row(img, "No, 505 don't", f, 0, 20, (100, 100, 100, 255), (255, 255, 255, 255), n)
+            bright.append(sum(c for c, p in img.getcolors(99999) if p[3] and p[0] == 255))
+        self.assertEqual(bright[0], 0)
+        self.assertLess(bright[1], bright[2])
+
+    def test_lookup_prefers_word_timings(self):
+        import asyncio
+        from omaspot import lyrics
+        plain = {"duration": 200, "syncedLyrics": "[00:01.00] a"}
+        words = {"duration": 201, "syncedLyrics": "[00:01.00] a", "lyricsfile": "words:"}
+        far = {**words, "duration": 240}
+        old = lyrics._ask
+        try:
+            for get, search, want in ((words, [], words), (plain, [plain, words], words), (plain, [far], plain),
+                                      (None, [plain, far], plain), (None, [far], None), (plain, OSError(), plain)):
+                async def ask(path, params):
+                    if path == "search" and isinstance(search, Exception):
+                        raise search
+                    return get if path == "get" else search
+                lyrics._ask = ask
+                self.assertEqual(asyncio.run(lyrics._lookup(self.ITEM)), want)
+        finally:
+            lyrics._ask = old
+
+    def test_layout_makes_room(self):
+        from omaspot import scene
+        for FW, FH, column in ((1224, 646, True), (1800, 900, True), (2500, 1300, True), (700, 600, False), (900, 700, True)):
+            L = scene.layout(FW, FH, 19.0, 1.0)
+            self.assertEqual(L.lyr_column, column, (FW, FH))
+            x0, y0, x1, y1 = L.lyr
+            self.assertTrue(0 <= L.sx and x1 <= FW and 0 <= y0 and y1 <= FH, (FW, FH))
+            if column:
+                self.assertGreater(x0, L.right)
+                self.assertAlmostEqual(L.sx, FW - x1, delta=1)                  # the whole group is centred
+            else:
+                self.assertGreater(y0, L.band_y)
+                self.assertLessEqual(y1, L.text_y)
+            still = scene.layout(FW, FH, 19.0)
+            self.assertAlmostEqual(L.text_y, still.text_y)                      # the title block never moves
+            self.assertLess(L.band_y + L.band_h * 0.45, L.text_y)
+        self.assertEqual(scene.layout(1224, 646, 19.0), scene.layout(1224, 646, 19.0, 0.0))
+
+    def test_column_fits_the_words_and_the_record(self):
+        from omaspot import scene
+        L = scene.layout(1890, 874, 23.0, 1.0, 440)
+        self.assertAlmostEqual(L.lyr[2] - L.lyr[0], 440)
+        self.assertAlmostEqual(L.sx, L.FW - L.lyr[2], delta=1)
+        lines = tuple((i * 1000, "words " * (1 + i % 12)) for i in range(40))
+        f = scene.font(21, True)
+        rows, first, _w = scene.lyric_rows(lines, f, 440)
+        n, pitch = scene.lyric_grid(L, 23.0)
+        box = scene.lyrics_box(L, 10.0, 23.0)
+        for pos in (-1, 0, 7, 20, 39):
+            _img, hits = scene.paint_lyrics(L, box, 10.0, 23.0, lines, rows, first, f, pos, ("#ffffff", "#aaaaaa"))
+            self.assertEqual(len(hits), n)                                  # always full, evenly spaced...
+            self.assertAlmostEqual(hits[0][0], L.cy - L.R)                  # ...from the record's top to its bottom
+            self.assertAlmostEqual(hits[-1][1], L.cy + L.R)
+            for a, b in zip(hits, hits[1:]):
+                self.assertAlmostEqual(a[1], b[0])
+            if 7 <= pos <= 20:                                              # mid-song: level with the centre
+                y0, y1, _i = next(h for h in hits if h[2] == pos)
+                self.assertAlmostEqual((y0 + y1) / 2, L.cy)
+
+    def test_lyrics_come_back_after_off_and_on(self):
+        """Off and on again loads an equal but new Lyrics object; it was never drawn (blank column)."""
+        import asyncio
+        from textual.app import App
+        from omaspot import focus, kittygfx
+        from omaspot.lyrics import Lyrics
+        shown = set()
+
+        class Demo(App):
+            def compose(self):
+                yield focus.FocusCanvas()
+
+        async def settle(c):
+            for _ in range(400):
+                await asyncio.sleep(0.01)
+                if c._lyr_t == float(c._lyr_want) and c._idle_frames > 6:
+                    return
+
+        async def nothing():
+            pass
+
+        async def run(playing):
+            app = Demo()
+            async with app.run_test(size=(136, 34)):
+                c = app.query_one(focus.FocusCanvas)
+                c.cava.start = c.cava.stop = nothing
+                c.gfx, c.playing, c.clock = True, playing, lambda: 1500
+                await c.activate()
+                load = lambda: Lyrics("u", tuple((i * 1000, f"line {i}") for i in range(20)))
+                for lyr, want in ((load(), True), (None, False), (load(), True)):
+                    c.set_lyrics(lyr)
+                    if playing:
+                        await asyncio.sleep(0.9)
+                    else:
+                        await settle(c)
+                    self.assertEqual(kittygfx.LYRICS_ID in shown, want, (playing, lyr is not None))
+                await c.deactivate()
+                shown.clear()
+        old = kittygfx.place, kittygfx.delete, kittygfx.cell_size, kittygfx.place_px, kittygfx.move
+        kittygfx.place = lambda w, img, x, y, cols, rows, image_id=0, z=-1: shown.add(image_id)
+        kittygfx.delete = lambda w, image_id: shown.discard(image_id)
+        kittygfx.place_px = kittygfx.move = lambda *a: None
+        kittygfx.cell_size = lambda: (9.0, 19.0)
+        try:
+            for playing in (False, True):
+                asyncio.run(run(playing))
+        finally:
+            kittygfx.place, kittygfx.delete, kittygfx.cell_size, kittygfx.place_px, kittygfx.move = old
+
+    def test_wrap(self):
+        from omaspot import scene
+        f = scene.font(18, True)
+        for text in ("some words that need a few rows to fit", "x" * 60):
+            rows = scene.wrap(text, f, 150)
+            self.assertGreater(len(rows), 1)
+            self.assertTrue(all(f.getlength(r) <= 150 for r in rows))
+            self.assertEqual("".join(rows).replace(" ", ""), text.replace(" ", ""))
+        self.assertEqual(scene.wrap("", f, 150), [])
+
+
 class PulseTests(unittest.TestCase):
     def test_beats_not_loudness(self):
         from omaspot.scene import Pulse
@@ -393,6 +611,36 @@ class DeviceRecoveryTests(unittest.TestCase):
         asyncio.run(sp.play(uris=["spotify:track:T"]))
         self.assertIn(("find",), calls)
         self.assertEqual(calls[-1], ("web", "PUT", "/me/player/play", "new-id"))     # retried on the fresh id
+
+    def test_play_restarts_soloist_when_spotify_lost_it(self):
+        """After sleep: Soloist says active, Spotify says 404 whatever we do, until Soloist is restarted."""
+        from omaspot.api import ApiError
+        for comes_back in (True, False):
+            sp, calls = self.make(False)
+            sp.REVIVE_GAP, sp.REVIVE_TRIES, said = 0, 3, []
+            sp.on_revive = lambda: said.append(1)
+            up = {"ok": False, "n": 0}
+
+            async def restart():
+                up["n"] += 1
+                up["ok"] = comes_back
+                return True
+
+            async def find_device():
+                return {"id": "x"} if up["ok"] else None
+
+            async def req(method, path, params=None, json=None, retry=True):
+                if path == "/me/player/play" and not up["ok"]:
+                    raise ApiError(404, "Device not found")
+                calls.append(("played",))
+            sp.local.restart, sp.find_device, sp.req = restart, find_device, req
+            if comes_back:
+                asyncio.run(sp.play(context="spotify:album:A"))
+                self.assertEqual(calls[-1], ("played",))
+            else:
+                for _ in range(2):                                   # tried again at once: no second restart
+                    self.assertRaises(ApiError, lambda: asyncio.run(sp.play(context="spotify:album:A")))
+            self.assertEqual((up["n"], len(said)), (1, 1))
 
     def test_resume_brings_omarchy_back(self):
         sp, calls = self.make(False)

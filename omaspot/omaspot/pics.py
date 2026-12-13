@@ -21,6 +21,14 @@ def parts_outside(vis: Region, occ: Region | None) -> list[Region]:
     return [r for r in parts if r.width > 0 and r.height > 0]
 
 
+def parts_around(vis: Region, occluders) -> list[Region]:
+    """vis minus every one of the occluders (a menu, message cards)."""
+    parts = [vis]
+    for occ in occluders:
+        parts = [p for part in parts for p in parts_outside(part, occ)]
+    return parts
+
+
 def put_parts(write, image_id: int, region: Region, px, parts, z: int, prev=None):
     """Show image_id (px = its pixel size, drawn over region) as one placement per part, each cropped to
     its piece. prev: the parts shown before; if their count changes, old placements are removed first."""
@@ -46,6 +54,7 @@ class Pics:
         self.slots: dict[str, dict] = {}
         self._ids = itertools.count(5000)
         self.occlude: Region | None = None      # a menu or modal: images under it are hidden
+        self.cards: tuple = ()                  # message cards on screen (regions), kept clear the same way
         self.dirty = False                      # placements are out of date; the next frame re-places them
 
     def request(self):
@@ -109,7 +118,7 @@ class Pics:
                             region, vis = r, v
                 except Exception:
                     region = None
-            parts = parts_outside(vis, self.occlude) if region is not None else []
+            parts = parts_around(vis, (self.occlude, *self.cards)) if region is not None else []
             if not parts:
                 region = None
             if region is None:

@@ -22,6 +22,8 @@ SHORTCUTS = [
     ("devices", "open('devices')", "d", "Devices", "Library"),
     ("queue", "toggle_queue", "u", "Queue panel", "Library"),
     ("turntable", "focus_mode", "f", "Turntable", "Window"),
+    ("lyrics", "lyrics", "y", "Lyrics in Turntable on / off", "Window"),
+    ("karaoke", "karaoke", "k", "Karaoke: light up the words as they're sung", "Window"),
     ("open_playing", "open_playing", "o", "Open what's playing (playlist / album)", "Window"),
     ("back", "back", "alt+left", "Back", "Window"),
     ("forward", "forward", "alt+right", "Forward", "Window"),

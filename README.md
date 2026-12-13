@@ -92,7 +92,10 @@ plugin itself with `omarchy plugin remove PrashantGC00.omaspot`.
 
 - Your Client ID and Soloist API key stay in `~/.config/soloist/.env` (mode 600). The installer reads the key
   hidden and hands it to Soloist on stdin, never on a command line. Your Spotify sign-in token is saved to
-  `~/.cache/omaspot/token.json` (mode 600). Nothing is sent anywhere except Spotify.
+  `~/.cache/omaspot/token.json` (mode 600). Nothing is sent anywhere except Spotify,
+  unless you turn on lyrics.
+- Lyrics are off by default. With them on, the playing song's title, artist, album and length go to
+  [LRCLIB](https://lrclib.net) while Turntable is open; answers are kept in `~/.cache/omaspot/lyrics`.
 - Sign-in uses OAuth PKCE (no client secret); the one-time callback server listens only on `127.0.0.1:8888`.
 - Soloist's control WebSocket has no password, so it's bound to `127.0.0.1`: programs on your computer can
   control playback, nothing on your network can.
@@ -108,6 +111,8 @@ plugin itself with `omarchy plugin remove PrashantGC00.omaspot`.
 | `s` `r` | shuffle / repeat | `z` | add song to queue |
 | `h` `l` `d` | Home / Liked Songs / Devices | `u` | queue panel |
 | `f` | Turntable view | alt+← alt+→ | back / forward |
+| `y` | lyrics in Turntable on / off (click a line to jump to it) | `k` | karaoke: words light up as they're sung |
+| `o` | open what's playing | | |
 | `?` | all shortcuts | `esc` | leave Turntable / hide |
 
 **The bar widget** shows a record that spins while Spotify plays and a scrolling "title · artist" for whatever is

@@ -106,6 +106,17 @@ class FocusCanvas(Widget):
         self.hover = None                        # the clickable spot under the mouse (scene.targets)
         self._swap_t, self._swap_prev = 1.0, None   # song change: the record slides into the sleeve and back
         self._labels = (None, {})                # the song cover in the record's hole, by rotation phase
+        self.lyrics = None                       # lyrics.Lyrics of the playing song (None: not shown)
+        self.clock = lambda: 0                   # playback position in ms (set by the app)
+        self._lyr_want = False                   # room for lyrics: they're there, or still loading after a song with some
+        self._lyr_t = 0.0                        # 0..1, how far the scene has made room for them
+        self._lyr_i, self._lyr_pos = -1, -1.0    # the current line, and the eased position gliding to it
+        self._lyr_rows = (None, None, None)      # (key, font, (rows, first rows, widest): scene.lyric_rows)
+        self._lyr_w = None                       # the column's width, gliding to the song's widest row
+        self._lyr_hits, self._lyr_key = [], None
+        self._sung = self._sung_drawn = None     # karaoke: (line, letters sung) now / as last drawn
+        self._gliding, self._odd = False, False  # the column's width is gliding; every other 60 fps tick
+        self._dx, self._placed = 0, {}           # the group's slide in px; {image: (its px at dx 0, row, z)}
         self._L = None                           # last layout + cell size, for clicks
         self._thumb_prev, self._thumb_t, self._thumb_sent = None, 1.0, None   # the thumbnail's change animation
         self.palette = list(DEFAULT_PALETTE)
@@ -116,7 +127,9 @@ class FocusCanvas(Widget):
         self.peaks = [0.0] * 40
         self.shown = [0.0] * 40
         self.title, self.sub, self.up_next = "", "", []
-        self._static_key = None    # what the sleeve/type layer was last drawn for
+        self._static_key = None    # what the sleeve layer was last drawn for
+        self._text_key = None      # and the text under it
+        self._still = None         # the layout without lyrics, where the text sits
         self._discs = (None, {})   # (size key, {phase: disc image})
         self._backdrop = None
         self.pulse = scene.Pulse()  # the album-colour wash beats with the bass
@@ -135,7 +148,7 @@ class FocusCanvas(Widget):
     async def activate(self):
         await self.cava.start()
         if not self._timer:
-            self._timer = self.set_interval(1 / (30 if self.gfx else 20), self._frame)
+            self._timer = self.set_interval(1 / (60 if self.gfx else 20), self._tick_frame)
 
     async def deactivate(self):
         if self._timer:
@@ -143,7 +156,8 @@ class FocusCanvas(Widget):
             self._timer = None
         if self.gfx:
             self._write(kittygfx.clear)
-            self._static_key = self._title_key = self._thumb_sent = None
+            self._static_key = self._text_key = self._title_key = self._thumb_sent = self._lyr_key = None
+            self._placed = {}
         await self.cava.stop()
 
     def _write(self, fn, *args):
@@ -166,6 +180,12 @@ class FocusCanvas(Widget):
             super().__init__()
             self.key = key
 
+    class Seek(Message):
+        """A lyric line was clicked: play from its time."""
+        def __init__(self, ms: int):
+            super().__init__()
+            self.ms = ms
+
     class Like(Message):
         """The heart by "artist · album" was clicked."""
         def __init__(self, uri):
@@ -184,6 +204,18 @@ class FocusCanvas(Widget):
         self.artist_text, self.artist_spans = artist_text(item)
         if item.get("uri") != self.uri:
             self.uri, self.liked = item.get("uri"), None
+
+    def set_lyrics(self, lyr, loading: bool = False):
+        """The song's timed lyrics; None = none, and the scene is centred as without them. While the next
+        song's are loading, the room stays as it is, so the record doesn't slide back and forth."""
+        want = lyr is not None or (loading and self._lyr_want)
+        self._gliding = False                    # (_wrap_lyrics sets it while the column changes width)
+        if lyr is self.lyrics and want == self._lyr_want:
+            return
+        self.lyrics, self._lyr_want, self._idle_frames = lyr, want, 0
+        if lyr is not None:
+            self._lyr_i = lyr.index(self.clock())
+            self._lyr_pos = float(self._lyr_i)
 
     def set_liked(self, uri, liked):
         if uri == self.uri and liked != self.liked:
@@ -209,10 +241,16 @@ class FocusCanvas(Widget):
             return None
         L, cw, ch = self._L
         px, py = (event.x + 0.5) * cw, (event.y + 0.5) * ch
+        if self.lyrics and L.lyr and L.lyr_column and L.lyr[0] <= px <= L.lyr[2]:
+            for y0, y1, i in self._lyr_hits:
+                if y0 <= py <= y1:
+                    return f"lyric:{i}"
         thumb = self.sleeve is not None
-        for name, (x0, y0, x1, y1) in scene.targets(L, ch, thumb, self.sub, getattr(self, "artist_text", ""),
+        if L.sx <= px <= L.sx + L.S and L.sy <= py <= L.sy + L.S:
+            return "sleeve"
+        for name, (x0, y0, x1, y1) in scene.targets(self._still, ch, thumb, self.sub, getattr(self, "artist_text", ""),
                                                     self.liked is not None, getattr(self, "artist_spans", None)):
-            if x0 <= px <= x1 and y0 <= py <= y1:
+            if name != "sleeve" and x0 <= px <= x1 and y0 <= py <= y1:
                 return name
         return None
 
@@ -252,6 +290,11 @@ class FocusCanvas(Widget):
             if self.uri:
                 self.post_message(self.Like(self.uri))
             return
+        if name and name.startswith("lyric:"):
+            i = int(name.split(":")[1])
+            if self.lyrics and i < len(self.lyrics.lines):
+                self.post_message(self.Seek(self.lyrics.lines[i][0]))
+            return
         key = self.open_target(name) if name else None
         if key:
             self.post_message(self.Open(key))
@@ -282,6 +325,15 @@ class FocusCanvas(Widget):
             s = self._styles[k] = Style(color=to_hex(fg), bgcolor=to_hex(bg))
         return s
 
+    def _sliding(self) -> bool:
+        """The scene is making room for lyrics (or taking it back): the only time it draws at 60 fps."""
+        return self._lyr_t != float(self._lyr_want) or self._gliding
+
+    async def _tick_frame(self):
+        self._odd = not self._odd
+        if not self.gfx or self._odd or self._sliding():      # 30 fps otherwise
+            await self._frame()
+
     async def _frame(self):
         # drawing happens in a worker thread (Pillow releases the GIL), so keys and clicks stay responsive
         if getattr(self, "_busy", False):
@@ -301,8 +353,17 @@ class FocusCanvas(Widget):
         w, h = self.size.width, self.size.height
         if w < 20 or h < 8 or not self.visible:
             return
+        if self.lyrics:                          # also while paused: a seek moves the current line
+            ms = self.clock()
+            self._lyr_i, n = self.lyrics.index(ms), None
+            if getattr(getattr(self.app, "settings", None), "karaoke", True):
+                n = self.lyrics.sung(self._lyr_i, ms)
+            self._sung = None if n is None else (self._lyr_i, round(n, 1))
         # paused and settled (record stopped, bars down): draw a few more frames, then stop until something moves
         moving = (self.playing or self.speed > 0.02 or self.pulse.value > 0.01 or getattr(self, "marquee", False)
+                  or self._lyr_t != float(self._lyr_want)
+                  or (self.lyrics is not None and (self._lyr_pos != self._lyr_i or self._sung != self._sung_drawn
+                                                   or self._lyr_w != math.ceil((self._lyr_rows[2] or (0, 0, 0))[2])))
                   or self._thumb_t < 1 or self._swap_t < 1 or bool(self.fx.parts)
                   or any(v > 0.01 for v in self.shown) or any(v > 0.01 for v in self.peaks))
         self._idle_frames = 0 if moving else self._idle_frames + 1
@@ -385,6 +446,8 @@ class FocusCanvas(Widget):
         vis = self._readable[1]
         self.fx.step(levels, dt, L, self._pref("fx_particles"), beat, vis)
         angle = round(self.fx.angle / 2) * 2 if self._pref("fx_drift") else 45.0   # the wash drifts (2° steps)
+        if self._backdrop and self._sliding() and self._backdrop[0][:2] == (size, tuple(map(tuple, self.palette))):
+            angle = self._backdrop[0][2]          # hold the wash still during a slide: redrawing it costs frames
         key = (size, tuple(map(tuple, self.palette)), angle)
         if not self._backdrop or self._backdrop[0] != key:
             self._backdrop = (key, scene.backdrop(size, self.palette, alpha=64, angle=angle))
@@ -394,7 +457,7 @@ class FocusCanvas(Widget):
         clear = Image.new("RGBA", (max(1, L.FW // 4), max(1, L.FH // 4)), (0, 0, 0, 0))
         img = scene.paint_bars(clear, L, self.shown, self.peaks, vis, 0.25, shown_beat,
                                self.fx.flash if self._pref("fx_sparkle") else None)
-        img = scene.paint_dust(img, L, self.fx, vis, 0.25)
+        # (the particles are their own layer above the sleeve and record: see _frame_kitty)
         wash.alpha_composite(img, dest=(max(0, round(off[0] / 4)), max(0, round(off[1] / 4))))
         return wash
 
@@ -406,6 +469,8 @@ class FocusCanvas(Widget):
             self._discs = (key, {})
         idx = int((self.rot % math.pi) / math.pi * scene.PHASES) % scene.PHASES
         img = self._discs[1].get(idx)
+        if img is None and self._sliding() and self._discs[1]:     # ~40 ms to draw: not in the middle of a slide
+            img = self._discs[1][min(self._discs[1], key=lambda i: abs(i - idx))]
         if img is None:
             tile = lambda g, fg, a, w, h: self._glyph(g, fg, a, scene.font(h * 0.86), w, h)
             img = self._discs[1][idx] = scene.disc(L.R, L.hole, tw, th, idx * math.pi / scene.PHASES, tile, tint)
@@ -417,19 +482,42 @@ class FocusCanvas(Widget):
                                   self.fx.needle(ch) if self._pref("fx_needle") and self.playing else (0.0, 0.0))
 
     async def _frame_kitty(self, w: int, h: int, dt: float, cw: float, ch: float):
-        L = scene.layout(int(w * cw), int(h * ch), ch)
-        self._L = (L, cw, ch)
+        sliding = self._sliding()
+        goal = float(self._lyr_want)               # the scene makes room for lyrics in ~0.5 s
+        if self._lyr_t != goal:
+            step = min(dt, 0.04) / 0.5             # a slow frame must not skip part of the slide
+            self._lyr_t = min(goal, self._lyr_t + step) if goal else max(goal, self._lyr_t - step)
+        t = self._lyr_t
+        FW, FH = int(w * cw), int(h * ch)
+        if self.lyrics is not None:
+            await self._wrap_lyrics(FW, FH, ch, dt)
+        still = scene.layout(FW, FH, ch)           # without lyrics; the title block always stays here
+        full = scene.layout(FW, FH, ch, 1.0, self._lyr_w) if t > 0 else None      # with all the room made
+        if full is None or not full.lyr_column:    # (the single line's room appears at once)
+            L = G = full or still
+        else:
+            # The sleeve and record are drawn where they sit without lyrics (G) and slid as images:
+            # kitty moves what it already has. Redrawing them for each step made the slide choppy.
+            L, G = scene.layout(FW, FH, ch, t * t * (3 - 2 * t), self._lyr_w), still
+        self._L, self._still = (L, cw, ch), still
         r = self.region
+        dx = round(L.sx - G.sx)
+        if dx != self._dx:
+            self._dx = dx
+            if self._placed:
+                self._write(kittygfx.move, [(i, px + dx, row, z) for i, (px, row, z) in self._placed.items()], cw)
+        if sliding and self._odd and self._static_key:     # between two drawn frames: only the slide
+            return
         # the wash and its pulse cover the whole window (title bar and controls too, under their text);
         # the bars and particles stay in the canvas
         if self._pref("full_wash"):
             sw, sh = self.app.size.width, self.app.size.height
             bars = await asyncio.to_thread(self._paint_bars_k, L, dt, (int(sw * cw), int(sh * ch)),
                                            (int(r.x * cw), int(r.y * ch)))
-            self._write(kittygfx.place, bars, 0, 0, sw, sh, kittygfx.BARS_ID, -3)
+            self._write(kittygfx.place, bars, 0, 0, sw, sh, kittygfx.BARS_ID, -4)
         else:
             bars = await asyncio.to_thread(self._paint_bars_k, L, dt)
-            self._write(kittygfx.place, bars, r.x, r.y, w, h, kittygfx.BARS_ID, -3)
+            self._write(kittygfx.place, bars, r.x, r.y, w, h, kittygfx.BARS_ID, -4)
         if self._swap_t < 1:
             self._swap_t = min(1.0, self._swap_t + dt / 0.9)
             if self._swap_t >= 1:
@@ -437,22 +525,49 @@ class FocusCanvas(Widget):
         # the album sleeve changes once the old record is back inside it
         cover = self._swap_prev if self._swap_t < 0.5 and self._swap_prev is not None and self.sleeve is None else self.cover
         hint = {"sleeve": "Open playlist" if self.sleeve is not None else "Open album"}.get(self.hover, "")
-        skey = (r.x, r.y, w, h, id(cover), id(self.sleeve), self.sleeve_name, self.position, self.title, self.sub,
-                tuple((e[0], e[1], id(e[2]) if len(e) > 2 else 0) for e in self.up_next), T.C.acc, T.C.hi, self.liked, hint)
+        colors = (T.C.hi, T.C.soft, T.C.acc, T.C.dim)
+        place = (r.x, r.y, w, h, id(self.sleeve), self.position, T.C.acc, T.C.hi)
+        skey = (G.sx, G.sy, G.S, id(cover), hint, place)
         if skey != self._static_key:
             self._static_key = skey
-            colors = (T.C.hi, T.C.soft, T.C.acc, T.C.dim)
-            st = await asyncio.to_thread(scene.paint_static, L, cw, ch, cover, self.title, self.sub, self.up_next, colors,
-                                         self.sleeve, self.sleeve_name, self.position, self.liked, hint)
-            self._write(kittygfx.place, st, r.x, r.y, w, h, kittygfx.STATIC_ID, -1)
-        await self._title_k(L, r, dt, cw, ch)
-        await self._thumb_k(L, r, dt, cw, ch)
+            st = await asyncio.to_thread(scene.paint_static, G, cw, ch, cover, "", "", (), colors,
+                                         self.sleeve, self.sleeve_name, self.position, None, hint, "sleeve")
+            x0, width = scene.static_box(G, cw)
+            self._place_group(st.crop((x0, 0, x0 + width, st.height)), r.x * cw + x0, r.y, cw, kittygfx.STATIC_ID, -2)
+        # the text: drawn where it is without lyrics, and left there
+        tkey = (still.sx, still.text_y, cover is None, self.sleeve_name, self.title, self.sub, self.liked, place,
+                tuple((e[0], e[1], id(e[2]) if len(e) > 2 else 0) for e in self.up_next))
+        if tkey != self._text_key:
+            self._text_key = tkey
+            st = await asyncio.to_thread(scene.paint_static, still, cw, ch, cover, self.title, self.sub, self.up_next,
+                                         colors, self.sleeve, self.sleeve_name, self.position, self.liked, "", "text")
+            x0, width = scene.static_box(still, cw)
+            row = max(0, int((still.text_y - ch) // ch))
+            self._write(kittygfx.place_px, st.crop((x0, int(row * ch), x0 + width, st.height)), round(r.x * cw + x0),
+                        r.y + row, cw, kittygfx.TEXT_ID, -2)
+        await self._title_k(still, r, dt, cw, ch)
+        await self._thumb_k(still, r, dt, cw, ch)
+        await self._lyrics_k(full, r, dt, cw, ch)
         self._tick = getattr(self, "_tick", 0) + 1
         if self._tick % 2 == 0 or self._idle_frames or self._swap_t < 1:   # record + arm at 15 fps (30 mid-swap)
-            shift = scene.swap_shift(L, self._swap_t)
-            box = scene.record_box(L, cw, ch, shift)
-            rec = await asyncio.to_thread(self._paint_record_k, L, box, cw, ch, shift)
-            self._write(kittygfx.place, rec, r.x + box[0], r.y + box[1], box[2], box[3], kittygfx.IMAGE_ID, -2)
+            shift = scene.swap_shift(G, self._swap_t)
+            box = scene.record_box(G, cw, ch, shift)
+            rec = await asyncio.to_thread(self._paint_record_k, G, box, cw, ch, shift)
+            self._place_group(rec, (r.x + box[0]) * cw, r.y + box[1], cw, kittygfx.IMAGE_ID, -3)
+        # the particles, on top of the sleeve and the record (z -1; still under the text)
+        parts = scene.particles_layer(L, self.fx, cw, ch) if self.fx.parts else None
+        if parts:
+            img, (c0, r0, cols, rows) = parts
+            self._write(kittygfx.place, img, r.x + c0, r.y + r0, cols, rows, kittygfx.PARTS_ID, -1)
+            self._parts_shown = True
+        elif getattr(self, "_parts_shown", False):
+            self._write(kittygfx.delete, kittygfx.PARTS_ID)
+            self._parts_shown = False
+
+    def _place_group(self, img, px: float, row: int, cw: float, image_id: int, z: int):
+        """Show one of the images that slide together (px: where it sits without lyrics)."""
+        self._placed[image_id] = (round(px), row, z)
+        self._write(kittygfx.place_px, img, round(px) + self._dx, row, cw, image_id, z)
 
     async def _title_k(self, L, r, dt: float, cw: float, ch: float):
         """The big title: drawn once when it fits; a long one slides left (~70 px/s), holds 2 s at the start of
@@ -461,7 +576,7 @@ class FocusCanvas(Widget):
         box = scene.title_box(L, cw, ch, thumb)
         text = self.title or "Nothing playing"
         self.marquee = scene.title_overflows(L, text, ch, thumb)
-        key = (r.x, r.y, box, text, T.C.hi, thumb)
+        key = (L.sx, L.text_y, r.x, r.y, box, text, T.C.hi, thumb)
         if key != getattr(self, "_title_key", None):
             self._title_key, self._title_off, self._title_hold = key, 0.0, 2.0
         elif not self.marquee:
@@ -477,7 +592,7 @@ class FocusCanvas(Widget):
                 if self._title_off >= loop:
                     self._title_off, self._title_hold = 0.0, 2.0
         img = await asyncio.to_thread(scene.paint_title, L, box, cw, ch, text, T.C.hi, self._title_off, thumb)
-        self._write(kittygfx.place, img, r.x + box[0], r.y + box[1], box[2], box[3], kittygfx.TITLE_ID, -1)
+        self._write(kittygfx.place_px, img, round((r.x + box[0]) * cw), r.y + box[1], cw, kittygfx.TITLE_ID, -2)
         self._title_sent = key
 
     async def _thumb_k(self, L, r, dt: float, cw: float, ch: float):
@@ -490,15 +605,58 @@ class FocusCanvas(Widget):
                 self._thumb_sent = None
             return
         box = scene.thumb_box(L, cw, ch)
-        key = (r.x, r.y, box, id(self.cover))
+        key = (L.sx, L.text_y, r.x, r.y, box, id(self.cover))
         if self._thumb_t >= 1 and self._thumb_sent == key:
             return
         self._thumb_t = min(1.0, self._thumb_t + dt / 0.35)
         img = await asyncio.to_thread(scene.paint_thumb, L, box, cw, ch, self.cover, self._thumb_prev, self._thumb_t)
-        self._write(kittygfx.place, img, r.x + box[0], r.y + box[1], box[2], box[3], kittygfx.THUMB_ID, -1)
+        self._write(kittygfx.place_px, img, round((r.x + box[0]) * cw), r.y + box[1], cw, kittygfx.THUMB_ID, -2)
         self._thumb_sent = key if self._thumb_t >= 1 else None
         if self._thumb_t >= 1:
             self._thumb_prev = None
+
+    async def _wrap_lyrics(self, FW: int, FH: int, ch: float, dt: float):
+        """Wrap the song's lines to the room there is (once per song and size), and glide the column to their width."""
+        lyr, room = self.lyrics, scene.layout(FW, FH, ch, 1.0).lyr
+        width = room[2] - room[0]
+        key = (lyr, round(width), ch)
+        if self._lyr_rows[0] != key:
+            def prepare():
+                f = scene.lyric_font(lyr.lines, ch * 0.95)
+                return f, scene.lyric_rows(lyr.lines, f, width)
+            self._lyr_rows = (key, *await asyncio.to_thread(prepare))
+        goal = float(math.ceil(self._lyr_rows[2][2]))
+        if self._lyr_w is None or self._lyr_t <= 0 or abs(goal - self._lyr_w) < 1:
+            self._lyr_w, self._gliding = goal, False
+        else:
+            self._gliding = True
+            self._lyr_w += (goal - self._lyr_w) * (1 - math.exp(-dt * 8))
+
+    async def _lyrics_k(self, L, r, dt: float, cw: float, ch: float):
+        """The lyrics, their own image: redrawn only while they glide to another line, fade in or are hovered."""
+        if self.lyrics is None or L is None or L.lyr is None or self._lyr_t < 0.7:      # fades in once there is room
+            if self._lyr_key is not None:
+                self._write(kittygfx.delete, kittygfx.LYRICS_ID)
+                self._lyr_key, self._lyr_hits = None, []
+            return
+        gap = self._lyr_i - self._lyr_pos
+        self._lyr_pos = float(self._lyr_i) if abs(gap) < 0.01 else self._lyr_pos + gap * (1 - math.exp(-dt * 9))
+        lyr, (rkey, f, wrapped) = self.lyrics, self._lyr_rows
+        if rkey is None or rkey[0] != lyr:      # a new song arrived mid-frame: wrapped on the next one
+            return
+        hover = int(self.hover.split(":")[1]) if (self.hover or "").startswith("lyric:") else None
+        box, sung = scene.lyrics_box(L, cw, ch), self._sung
+        self._sung_drawn = sung
+        key = (lyr, L.lyr, r.x, r.y, box, round(self._lyr_pos, 3), self._lyr_t, hover, sung, T.C.hi, T.C.soft)
+        if key == self._lyr_key:
+            return
+        img, self._lyr_hits = await asyncio.to_thread(
+            scene.paint_lyrics, L, box, cw, ch, lyr.lines, wrapped[0], wrapped[1], f, self._lyr_pos,
+            (T.C.hi, T.C.soft), (self._lyr_t - 0.7) / 0.3, hover, sung)
+        if lyr is not self.lyrics:                  # the song changed while this was drawn
+            return
+        self._write(kittygfx.place, img, r.x + box[0], r.y + box[1], box[2], box[3], kittygfx.LYRICS_ID, -2)
+        self._lyr_key = key
 
     # ---- composition ----
     def _paint(self, W: int, H: int):

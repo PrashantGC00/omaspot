@@ -121,3 +121,8 @@ def uri_id(uri: str | None) -> str | None:
     """spotify:artist:ID → ID"""
     parts = (uri or "").split(":")
     return parts[2] if len(parts) == 3 else None
+
+
+def plain(text: str) -> str:
+    """Text to put in Textual markup as it is: "Song [Live]" (textual.markup.escape misses capitalised tags)."""
+    return text.replace("[", "\\[")

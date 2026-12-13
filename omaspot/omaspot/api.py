@@ -32,6 +32,7 @@ class Spotify:
         self.http = httpx.AsyncClient(base_url=BASE, timeout=15)
         self.device_id: str | None = None
         self.local = local or Soloist()
+        self.on_revive = None                  # called when Soloist has to be restarted (the app says so)
 
     async def close(self):
         await self.http.aclose()
@@ -215,7 +216,33 @@ class Spotify:
             await self.find_device()
             await self.make_here(force=True)
             await asyncio.sleep(0.5)
-            await self.req("PUT", "/me/player/play", params=self._dev(), json=body or None)
+            try:
+                await self.req("PUT", "/me/player/play", params=self._dev(), json=body or None)
+            except ApiError as e:
+                if e.status != 404 or not await self.revive():
+                    raise
+                await self.req("PUT", "/me/player/play", params=self._dev(), json=body or None)
+
+    REVIVE_TRIES, REVIVE_GAP, REVIVE_EVERY = 15, 1.0, 60.0
+    _revived_at = float("-inf")
+
+    async def revive(self) -> bool:
+        """After the computer slept, Soloist can believe it's online and active (it even keeps playing) while
+        Spotify has dropped it from the account's devices; `ctl activate` doesn't help. Restart it and wait until
+        Spotify lists it again. At most once a minute, so a real outage doesn't restart it over and over."""
+        now = time.monotonic()
+        if now - self._revived_at < self.REVIVE_EVERY:
+            return False
+        self._revived_at = now
+        if self.on_revive:
+            self.on_revive()
+        if not await self.local.restart():
+            return False
+        for _ in range(self.REVIVE_TRIES):
+            await asyncio.sleep(self.REVIVE_GAP)
+            if await self.make_here(force=True) and await self.find_device():
+                return True
+        return False
 
     async def make_here(self, force: bool = False) -> bool:
         """Make Omarchy the active Spotify Connect device through Soloist (local, ~10 ms). Spotify answers 404

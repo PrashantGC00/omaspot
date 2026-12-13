@@ -165,3 +165,9 @@ Transport.idle IconButton:hover { color: $vaccdim; }
 .prow.capturing { background: $vaccbg; }
 .pfixed { height: auto; padding: 1 1 0 1; }
 .prow.action { margin-top: 1; }
+
+/* message cards: like the right-click menu, just above the player bar / Turntable's controls */
+ToastRack { margin: 0 0 5 0; padding: 0 2; scrollbar-size-vertical: 0; }
+Toast { width: auto; max-width: 56; margin-top: 0; padding: 0 1; background: $vpanel; color: $vfg; border: round $vdim; pointer: pointer; }
+Toast.-information, Toast.-warning { border: round $vdim; }
+Toast.-error { border: round $vbad; }
