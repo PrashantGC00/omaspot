@@ -58,15 +58,22 @@ def load() -> dict:
     }
 
 
-def accent_from_palette(palette, fallback: str) -> str:
-    """The album colour that reads best as an accent: the most saturated of the 4, lifted until it's
-    bright enough to sit on a dark background."""
+def most_colourful(palette):
+    """The palette colour with the most colour to give (saturation, weighted away from black and white),
+    or None for an empty palette. Shared by the UI accent and the karaoke colour, so they agree."""
     best, score = None, -1.0
     for c in palette or []:
-        h, l, s = colorsys.rgb_to_hls(*(v / 255 for v in c))
+        h, l, s = colorsys.rgb_to_hls(*(v / 255 for v in c[:3]))
         sc = s * (0.4 + min(l, 1 - l))
         if sc > score:
             best, score = c, sc
+    return best
+
+
+def accent_from_palette(palette, fallback: str) -> str:
+    """The album colour that reads best as an accent: the most saturated of the 4, lifted until it's
+    bright enough to sit on a dark background."""
+    best = most_colourful(palette)
     if best is None:
         return fallback
     h, l, s = colorsys.rgb_to_hls(*(v / 255 for v in best))

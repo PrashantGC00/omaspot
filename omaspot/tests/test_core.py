@@ -413,6 +413,21 @@ class LyricsTests(unittest.TestCase):
         bw = [(20, 18, 22), (60, 60, 62), (140, 140, 138), (230, 230, 228)]
         self.assertEqual(scene.karaoke_colour(bw, "#101315", "#d9dbdc"), "#d9dbdc")
         self.assertEqual(scene.karaoke_colour([(12, 10, 10)] * 4, "#101315", "#d9dbdc"), "#d9dbdc")
+        # padding from the default palette (few-colour covers, no cover) isn't the cover's colour
+        from PIL import Image
+        from omaspot.covers import DEFAULT_PALETTE, extract_palette
+        self.assertEqual(scene.karaoke_colour(DEFAULT_PALETTE, "#101315", "#d9dbdc"), "#d9dbdc")
+        bw2 = extract_palette(Image.new("RGB", (64, 64), (0, 0, 0)))
+        self.assertEqual(scene.karaoke_colour(bw2, "#101315", "#d9dbdc"), "#d9dbdc")
+        # a deep navy sleeve, boosted toward grey by extract_palette, still gives its blue
+        navy = extract_palette(Image.new("RGB", (64, 64), (10, 10, 70)))
+        self.assertNotEqual(scene.karaoke_colour(navy, "#101315", "#d9dbdc"), "#d9dbdc")
+        # a sepia-toned photo: a faint cast, not a colour
+        self.assertEqual(scene.karaoke_colour([(150, 130, 120)] * 4, "#101315", "#d9dbdc"), "#d9dbdc")
+        # cream paper wins the saturation score but isn't a colour: the tan beside it is used
+        cream = [(245, 235, 225), (140, 115, 95), (60, 50, 45), (200, 180, 160)]
+        c = rgb(scene.karaoke_colour(cream, "#101315", "#d9dbdc"))
+        self.assertAlmostEqual(hue(c), hue((140, 115, 95)), delta=0.02)
 
     def test_lookup_prefers_word_timings(self):
         import asyncio

@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 from . import theme as T
+from .covers import DEFAULT_PALETTE
 
 FONT = "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf"
 FONT_BOLD = "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Bold.ttf"
@@ -721,23 +722,30 @@ def paint_static(L: Layout, cw: float, ch: float, cover, title: str, sub: str, u
 _karaoke: dict = {}
 
 
+def _raw_spread(c) -> float:
+    """How far apart a palette colour's channels were on the cover itself. covers.extract_palette mixes
+    dark colours (channel sum < 120) 35% toward (200, 200, 200), which shrinks a deep navy's spread to
+    0.65x; such a colour (every channel ≥ 70, sum < 288) is measured as it was before the mix."""
+    spread = max(c) - min(c)
+    if min(c) >= 70 and sum(c) < 0.65 * 120 + 3 * 70:
+        return spread / 0.65
+    return spread
+
+
 def karaoke_colour(palette, bg: str, hi: str) -> str:
     """The colour sung words light up in: the cover's most colourful colour, its lightness moved toward the
     theme's text colour (lighter on a dark window, darker on a light one) until it reads as text (4.5:1).
-    A black-and-white cover has no colour to give (judged on the raw cover, before any boost), and a colour
-    that can't reach 4.5:1 would be hard to read: both give `hi`. Cached: it runs every Turntable frame."""
+    Only real, coloured cover colours count: greys and faint tints (JPEG noise, cream paper) are left out
+    before the pick, and so is the default palette that pads covers with few colours (or stands in for no
+    cover). Nothing left, or no way to reach 4.5:1: `hi`. Cached: it runs every Turntable frame."""
     import colorsys
     key = (tuple(tuple(int(v) for v in c[:3]) for c in palette or []), bg, hi)
     if key in _karaoke:
         return _karaoke[key]
-    best, score = None, -1.0
-    for c in key[0]:                                   # the same pick as theme.accent_from_palette
-        _h, l, s = colorsys.rgb_to_hls(*(v / 255 for v in c))
-        sc = s * (0.4 + min(l, 1 - l))
-        if sc > score:
-            best, score = c, sc
+    pad = {tuple(c) for c in DEFAULT_PALETTE}
+    best = T.most_colourful([c for c in key[0] if c not in pad and _raw_spread(c) >= 40])
     out = hi
-    if best is not None and max(best) - min(best) >= 40:
+    if best is not None:
         lb = _lum(T.rgb(bg))
         up = _lum(T.rgb(hi)) >= lb                     # which way text goes on this window
         h, l, s = colorsys.rgb_to_hls(*(v / 255 for v in best))
