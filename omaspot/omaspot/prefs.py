@@ -34,7 +34,7 @@ ROWS = [
     ("fx_drift", ("toggle", "Moving colours", "The colour wash slowly turns, faster when the music is busy")),
     ("full_wash", ("toggle", "Colour across the whole window", "The wash and pulse also cover the title bar and controls")),
     ("lyrics", ("toggle", "Lyrics", "Timed lyrics beside the record (looks songs up on lrclib.net)")),
-    ("karaoke", ("toggle", "Karaoke", "Each word lights up as it's sung, for songs that have word timings")),
+    ("karaoke", ("toggle", "Karaoke", "Words light up in the cover's colour as they're sung, for songs that have word timings")),
     ("MOTION", None),
     ("scroll_glide", ("toggle", "Smooth scrolling", "The wheel moves one row at a time (off: two)")),
     ("NOTIFICATIONS", None),

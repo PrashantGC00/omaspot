@@ -394,6 +394,26 @@ class LyricsTests(unittest.TestCase):
         self.assertEqual(bright[0], 0)
         self.assertLess(bright[1], bright[2])
 
+    def test_karaoke_colour_comes_from_the_cover(self):
+        import colorsys
+        from omaspot import scene
+        from omaspot.theme import rgb
+        hue = lambda c: colorsys.rgb_to_hls(*(v / 255 for v in c))[0]
+        for cover in ((20, 40, 160), (120, 10, 20), (30, 90, 40)):
+            c = rgb(scene.karaoke_colour([cover] * 4, "#101315", "#d9dbdc"))
+            self.assertAlmostEqual(hue(c), hue(cover), delta=0.02)
+            self.assertGreaterEqual((scene._lum(c) + 0.05) / (scene._lum(rgb("#101315")) + 0.05), 4.4)
+        self.assertEqual(scene.karaoke_colour([(60, 60, 62)] * 4, "#101315", "#d9dbdc"), "#d9dbdc")
+        # a light window: darker instead of a pale pastel
+        for cover in ((20, 40, 160), (220, 60, 60), (240, 200, 40)):
+            c = rgb(scene.karaoke_colour([cover] * 4, "#eff1f5", "#4c4f69"))
+            self.assertAlmostEqual(hue(c), hue(cover), delta=0.02)
+            self.assertGreaterEqual((scene._lum(rgb("#eff1f5")) + 0.05) / (scene._lum(c) + 0.05), 4.4)
+        # black and white with slightly tinted shadows (JPEG noise): no colour
+        bw = [(20, 18, 22), (60, 60, 62), (140, 140, 138), (230, 230, 228)]
+        self.assertEqual(scene.karaoke_colour(bw, "#101315", "#d9dbdc"), "#d9dbdc")
+        self.assertEqual(scene.karaoke_colour([(12, 10, 10)] * 4, "#101315", "#d9dbdc"), "#d9dbdc")
+
     def test_lookup_prefers_word_timings(self):
         import asyncio
         from omaspot import lyrics

@@ -18,6 +18,8 @@ from dataclasses import dataclass
 
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
+from . import theme as T
+
 FONT = "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf"
 FONT_BOLD = "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Bold.ttf"
 TEXT_ROWS = 6.2                 # height of the stacked details under the sleeve, in cell rows
@@ -716,6 +718,46 @@ def paint_static(L: Layout, cw: float, ch: float, cover, title: str, sub: str, u
 
 
 # ---------------- 4. lyrics ----------------
+_karaoke: dict = {}
+
+
+def karaoke_colour(palette, bg: str, hi: str) -> str:
+    """The colour sung words light up in: the cover's most colourful colour, its lightness moved toward the
+    theme's text colour (lighter on a dark window, darker on a light one) until it reads as text (4.5:1).
+    A black-and-white cover has no colour to give (judged on the raw cover, before any boost), and a colour
+    that can't reach 4.5:1 would be hard to read: both give `hi`. Cached: it runs every Turntable frame."""
+    import colorsys
+    key = (tuple(tuple(int(v) for v in c[:3]) for c in palette or []), bg, hi)
+    if key in _karaoke:
+        return _karaoke[key]
+    best, score = None, -1.0
+    for c in key[0]:                                   # the same pick as theme.accent_from_palette
+        _h, l, s = colorsys.rgb_to_hls(*(v / 255 for v in c))
+        sc = s * (0.4 + min(l, 1 - l))
+        if sc > score:
+            best, score = c, sc
+    out = hi
+    if best is not None and max(best) - min(best) >= 40:
+        lb = _lum(T.rgb(bg))
+        up = _lum(T.rgb(hi)) >= lb                     # which way text goes on this window
+        h, l, s = colorsys.rgb_to_hls(*(v / 255 for v in best))
+        s = min(1.0, max(s, 0.35))
+        l = max(l, 0.58) if up else min(l, 0.42)
+        for _ in range(40):
+            c = tuple(int(round(v * 255)) for v in colorsys.hls_to_rgb(h, l, s))
+            a, b = max(_lum(c), lb), min(_lum(c), lb)
+            if (a + 0.05) / (b + 0.05) >= 4.5:
+                out = T.hexc(c)
+                break
+            l += 0.025 if up else -0.025
+            if not 0.0 <= l <= 1.0:
+                break
+    if len(_karaoke) > 64:
+        _karaoke.clear()
+    _karaoke[key] = out
+    return out
+
+
 BREAK = "\uf001"                # an instrumental break: a music note
 
 
@@ -831,12 +873,14 @@ def lyrics_box(L: Layout, cw: float, ch: float):
 
 
 def paint_lyrics(L: Layout, box, cw: float, ch: float, lines, rows, first, f, pos: float, colors,
-                 alpha: float = 1.0, hover: int | None = None, sung=None):
+                 alpha: float = 1.0, hover: int | None = None, sung=None, lit: str | None = None):
     """(image, [(y0, y1, line)] for clicks). pos is the current line, fractional while it glides to the next.
     The rows always fill the record's height: the current line is bright and level with the record's centre,
     except near the song's start and end, where the column stays full and the bright line moves instead.
-    sung = (line, letters sung) while karaoke runs: that line lights up letter by letter."""
+    sung = (line, letters sung) while karaoke runs: that line lights up letter by letter.
+    lit = the colour of the current line instead of `hi` (karaoke: from the cover)."""
     hi, soft = colors
+    lit = lit or hi
     c0, r0, cols, nrows = box
     img = Image.new("RGBA", (int(round(cols * cw)), int(round(nrows * ch))), (0, 0, 0, 0))
     ox, oy = c0 * cw, r0 * ch
@@ -844,7 +888,7 @@ def paint_lyrics(L: Layout, box, cw: float, ch: float, lines, rows, first, f, po
     if not L.lyr_column:                                # narrow window: just the current line
         i = round(pos)
         if i >= 0:
-            text, bright = fit(lines[i][1] or BREAK, f, x1 - x0), _rgba(hi, int(255 * alpha))
+            text, bright = fit(lines[i][1] or BREAK, f, x1 - x0), _rgba(lit, int(255 * alpha))
             if sung and sung[0] == i:
                 _draw_row(img, text, f, int(x0 - ox), y0 - oy + ch * 0.6, _rgba(soft, int(165 * alpha)), bright, sung[1])
             else:
@@ -868,7 +912,7 @@ def paint_lyrics(L: Layout, box, cw: float, ch: float, lines, rows, first, f, po
         if fade <= 0.03:
             continue
         on = 1.0 if i == hover else max(0.0, 1 - abs(i - pos))       # how much it's the current line
-        s, h = _rgba(soft, 0), _rgba(hi, 0)
+        s, h = _rgba(soft, 0), _rgba(hi if i == hover and abs(i - pos) >= 1 else lit, 0)
         shade = lambda on: tuple(int(s[c] + (h[c] - s[c]) * on) for c in range(3)) \
             + (int(255 * alpha * fade * (0.62 + 0.38 * on)),)
         cy = L.cy - L.R + (slot + 0.5) * pitch

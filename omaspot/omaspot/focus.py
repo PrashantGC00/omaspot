@@ -325,6 +325,9 @@ class FocusCanvas(Widget):
             s = self._styles[k] = Style(color=to_hex(fg), bgcolor=to_hex(bg))
         return s
 
+    def _karaoke(self) -> bool:
+        return getattr(getattr(self.app, "settings", None), "karaoke", True)
+
     def _sliding(self) -> bool:
         """The scene is making room for lyrics (or taking it back): the only time it draws at 60 fps."""
         return self._lyr_t != float(self._lyr_want) or self._gliding
@@ -356,7 +359,7 @@ class FocusCanvas(Widget):
         if self.lyrics:                          # also while paused: a seek moves the current line
             ms = self.clock()
             self._lyr_i, n = self.lyrics.index(ms), None
-            if getattr(getattr(self.app, "settings", None), "karaoke", True):
+            if self._karaoke():
                 n = self.lyrics.sung(self._lyr_i, ms)
             self._sung = None if n is None else (self._lyr_i, round(n, 1))
         # paused and settled (record stopped, bars down): draw a few more frames, then stop until something moves
@@ -647,12 +650,14 @@ class FocusCanvas(Widget):
         hover = int(self.hover.split(":")[1]) if (self.hover or "").startswith("lyric:") else None
         box, sung = scene.lyrics_box(L, cw, ch), self._sung
         self._sung_drawn = sung
-        key = (lyr, L.lyr, r.x, r.y, box, round(self._lyr_pos, 3), self._lyr_t, hover, sung, T.C.hi, T.C.soft)
+        # songs with word timings light up in the cover's colour; others keep the plain bright line
+        lit = scene.karaoke_colour(self.palette, T.C.bg, T.C.hi) if lyr.words and self._karaoke() else T.C.hi
+        key = (lyr, lit, L.lyr, r.x, r.y, box, round(self._lyr_pos, 3), self._lyr_t, hover, sung, T.C.hi, T.C.soft)
         if key == self._lyr_key:
             return
         img, self._lyr_hits = await asyncio.to_thread(
             scene.paint_lyrics, L, box, cw, ch, lyr.lines, wrapped[0], wrapped[1], f, self._lyr_pos,
-            (T.C.hi, T.C.soft), (self._lyr_t - 0.7) / 0.3, hover, sung)
+            (T.C.hi, T.C.soft), (self._lyr_t - 0.7) / 0.3, hover, sung, lit)
         if lyr is not self.lyrics:                  # the song changed while this was drawn
             return
         self._write(kittygfx.place, img, r.x + box[0], r.y + box[1], box[2], box[3], kittygfx.LYRICS_ID, -2)
